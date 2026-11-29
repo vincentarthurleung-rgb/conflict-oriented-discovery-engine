@@ -7,21 +7,29 @@ def evidence_inventory(artifacts):
     observations = []
     coverage = None
     comparisons = None
+    applicability = None
+    formal_dispatch = None
     for artifact in artifacts:
         path = artifact["path"]
         if not (path.endswith("/core.json") or path.endswith("/scientific_inclusion_coverage.json")
-                or path.endswith("/scientific_comparison.json")):
+                or path.endswith("/scientific_comparison.json") or path.endswith("/observation_applicability.json")
+                or path.endswith("/formal_qualification_dispatch.json")):
             continue
         if hashlib.sha256(artifact["utf8"].encode()).hexdigest() != artifact["sha256"]:
             raise ValueError("evidence_report_artifact_hash_drift")
         value = json.loads(artifact["utf8"])
         reference = {"path": path, "sha256": artifact["sha256"]}
-        if path.endswith("/scientific_inclusion_coverage.json"):
+        if path.endswith("/observation_applicability.json"):
+            applicability = {"artifact":reference, **value}
+        elif path.endswith("/formal_qualification_dispatch.json"):
+            formal_dispatch = {"artifact":reference, **value}
+        elif path.endswith("/scientific_inclusion_coverage.json"):
             coverage = {"artifact": reference, "recorded_counts_and_limits": value}
         elif path.endswith("/scientific_comparison.json"):
             comparisons = {"artifact": reference, "input_state": value["input_state"],
                            "denominators": value["denominators"],
-                           "formal_authority_blockers": value["formal_authority_blockers"]}
+                           "formal_authority_blockers": value["formal_authority_blockers"],
+                           "propositions":value["propositions"], "pairs":value["pairs"]}
         else:
             formal = value["ExperimentalObservationV3"]
             observations.append({"artifact": reference,
@@ -38,6 +46,7 @@ def evidence_inventory(artifacts):
             "scientific_authorization": False, "human_gold": False, "trusted_grounding": False,
             "retained_core_record_count": len(observations), "observations": observations,
             "coverage": coverage, "comparison": comparisons,
+            "observation_applicability":applicability, "formal_dispatch":formal_dispatch,
             "limitations": ["Retained records are not qualified findings or full-publication recall",
                             "Absent fields and unresolved eligibility remain unresolved",
                             "Offline provider fixtures are not real scientific validation"]}

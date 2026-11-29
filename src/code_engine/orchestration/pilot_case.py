@@ -10,7 +10,7 @@ from code_engine.fulltext.source_windows import coverage as window_coverage,aggr
 from code_engine.system_b.annotation_schemas.registry import canonical_json
 from code_engine.discovery.ai_review_shadow import content_hash,file_hash,load_bound_packet,bind_review
 from code_engine.discovery.pilot_acceptance import export_review_package
-from code_engine.orchestration.pilot_delivery import make_case_package,case_queue_row,case_review_rows,STAGES
+from code_engine.orchestration.pilot_delivery import make_case_package,case_queue_row,case_review_rows,STAGES,STAGES_V5
 from code_engine.orchestration.pilot_budget import ModelBudget,BudgetStop,cost_nusd
 from code_engine.corpus.historical_seen import SeenBlocked
 from code_engine.construction.handoff_adapter import validate_construction_document,NORMALIZATION,construction
@@ -52,6 +52,7 @@ class PilotCaseExecutor:
 
     def _run_locked(self,request):
         cid=request['case_id']
+        stages=STAGES if request.get('assessment_generation')=='native_source_assessment_generation_v1' else STAGES_V5
         from code_engine.orchestration.pilot_dependencies import effective_dependencies
         dependencies=self.backend.dependency_manifest() if hasattr(self.backend,'dependency_manifest') else effective_dependencies(Path(__file__).resolve().parents[3],fixture=self.backend.fixture)
         inclusion_inputs=inclusion_input_identity(request)
@@ -90,7 +91,7 @@ class PilotCaseExecutor:
             tip=m['stages'][-1]['stage_sha256'] if m['stages'] else fingerprint
             done={r['stage'] for r in m['stages']}
             m.update(terminal_state='MODEL_FAILED',terminal_reason='INTERRUPTED_ATTEMPT; uncertain dispatch spend retained, no model re-dispatch.')
-            for stage in STAGES:
+            for stage in stages:
                 if stage in done:continue
                 row={'case_id':cid,'stage':stage,'status':'executed' if stage in ('dataset_export','atlas_export') else 'blocked','reason':'Recovery exports the interrupted attempt without rerunning paid work.' if stage in ('dataset_export','atlas_export') else m['terminal_reason'],'previous_sha256':tip,'output_sha256':None}
                 row['stage_sha256']=content_hash(row);tip=row['stage_sha256'];m['stages'].append(row)
@@ -122,7 +123,7 @@ class PilotCaseExecutor:
         dest.mkdir();manifest={'case_id':cid,'question':request['question'],'scope':request.get('scope',{}),'evidence_mode':request['evidence_mode'],
                               'input_sha256':fingerprint,'historical_root':self.seen.root,'stages':[],
                               'sources':[],'has_deterministic_model_stubs':self.backend.fixture,'effective_dependencies_sha256':dependencies['sha256'],
-                              'terminal_state':None,'terminal_reason':None,'stage_contract_version':'case_stages_v5','effective_inclusion_inputs_sha256':inclusion_inputs,'effective_comparison_inputs_sha256':comparison_inputs,'effective_semantic_grounding_inputs_sha256':semantic_inputs,'derived_execution_dependencies_sha256':derived_dependencies,'scientific_question_identity':question_identity(request),'continuation_of_package_sha256':request.get('continuation_of_package_sha256')}
+                              'terminal_state':None,'terminal_reason':None,'stage_contract_version':'case_stages_v6' if stages==STAGES else 'case_stages_v5','effective_inclusion_inputs_sha256':inclusion_inputs,'effective_comparison_inputs_sha256':comparison_inputs,'effective_semantic_grounding_inputs_sha256':semantic_inputs,'derived_execution_dependencies_sha256':derived_dependencies,'scientific_question_identity':question_identity(request),'continuation_of_package_sha256':request.get('continuation_of_package_sha256')}
         durable(dest/'manifest.progress.json',canonical_json(manifest)+'\n')
         artifacts=[];pairs=[];comparison=None;tip=fingerprint;active=None;active_window=None;source_plans={};window_states={};all_records=[];sources=[];inclusion=InclusionLedger(request);paper_decisions={}
         def save(name,value):
@@ -231,7 +232,7 @@ class PilotCaseExecutor:
             if request['evidence_mode']=='development_research_run' and request.get('scope',{}).get('review_scope')!='DEVELOPMENT_RESEARCH_RUN':raise CaseIntegrity('development_review_scope_required')
             if request['evidence_mode']=='development_research_run' and (getattr(self.budget,'authorization_scope',None)!='single_case_research_model_spend' or getattr(self.budget,'case_id',None)!=cid):raise CaseIntegrity('single_case_research_budget_required_no_pilot_budget_reuse')
             if request['evidence_mode']=='authorized_new_pilot' and (self.backend.fixture or self.budget.offline):raise CaseIntegrity('offline_fixture_cannot_execute_new_pilot')
-            for stage in STAGES[:-2]:
+            for stage in stages[:-2]:
                 active=stage
                 if stage=='intake':
                     if not request['question'].strip():raise CaseIntegrity('question_missing')
@@ -405,6 +406,38 @@ class PilotCaseExecutor:
                     records=[r for r in all_records if r['inclusion']['downstream_processing_permitted']]
                     save('observation_processing_decisions.json',{'retained_native_records':len(all_records),'records_permitted_downstream':len(records),'decisions':[r['inclusion'] for r in all_records]})
                     value={'retained_native_records':len(all_records),'downstream_records':len(records),'scientifically_excluded_native_records_retained':len(all_records)-len(records)}
+                elif stage=='observation_applicability':
+                    if request.get('assessment_generation') != 'native_source_assessment_generation_v1':
+                        event(stage,'skipped','Automatic source assessment not selected; historical input mode retained.');continue
+                    from code_engine.orchestration.pilot_assessment_generation import generate_inclusion
+                    generated=[];invalid=[]
+                    for r in all_records:
+                        try:
+                            candidate=generate_inclusion(request,r)
+                            if 'scientific_inclusion_model' in request['model_stages']:
+                                from code_engine.orchestration.pilot_assessment_generation import inclusion_model_payload,accept_inclusion_proposal
+                                raw=model('scientific_inclusion_model',r['record_key'],inclusion_model_payload(request,r,candidate))
+                                candidate=accept_inclusion_proposal(candidate,raw)
+                            # Existing B3 validator remains the decision producer.
+                            inclusion.assessments=[a for a in inclusion.assessments if not (a.get('scope_level')=='observation' and a.get('scope_identity')==candidate['scope_identity'])]
+                            inclusion.assessments.append(candidate);generated.append(candidate)
+                            formal=json.loads(r['core'].read_text())['ExperimentalObservationV3']
+                            r['inclusion']=inclusion.decide(r['source'],scope_level='observation',scope_identity=formal['observation_id'],observation=formal)
+                            if r['inclusion']['assessment_state']!='ASSESSED':invalid.append({'observation_id':formal['observation_id'],'reason':r['inclusion']['reason']})
+                        except (ValueError,KeyError,TypeError,IndexError,OSError) as error:
+                            r['inclusion']={**r['inclusion'],'assessment_state':'INVALID_ASSESSMENT','decision':'UNCERTAIN','downstream_processing_permitted':False,'reason':str(error)}
+                            r['inclusion']['revision_identity']='scientific_inclusion_revision:'+content_hash({k:v for k,v in r['inclusion'].items() if k!='revision_identity'})
+                            inclusion.rows.append(r['inclusion'])
+                            invalid.append({'record_key':r['record_key'],'reason':type(error).__name__+':'+str(error)})
+                        if invalid:break
+                    save('scientific_inclusion_assessments.generated.json',{'schema_version':'source_grounded_scientific_inclusion_v1','question_identity':question_identity(request),'assessments':generated,'scientific_authorization':False})
+                    save('observation_applicability.json',{'rows':[r['inclusion'] for r in all_records],'invalid':invalid,'scientific_authorization':False})
+                    records=[r for r in all_records if r['inclusion']['downstream_processing_permitted']]
+                    value={'assessed_observations':sum(r['inclusion']['assessment_state']=='ASSESSED' for r in all_records),'invalid':invalid,'retained_native_records':len(all_records)}
+                    if invalid:
+                        event(stage,'blocked','Invalid observation source assessment; dependent phases stopped.',value)
+                        manifest.update(terminal_state='INTEGRITY_FAILED',terminal_reason='B3_SOURCE_ASSESSMENT_INVALID; original observations and raw responses retained')
+                        break
                 elif stage=='source_grounded_linkage':
                     from code_engine.orchestration.pilot_linkage import VERSION as LINKAGE_VERSION,prepare_stage,assess_stage
                     summaries=[];active_window=None
@@ -485,6 +518,26 @@ class PilotCaseExecutor:
                     value=manifest['initial_discovery_summary']
                     event(stage,'executed','Deterministic exploratory direction signals; all retained native records, no Work comparison or formal admission prerequisite.',value)
                     continue
+                elif stage=='scientific_comparison_generation':
+                    if request.get('assessment_generation') != 'native_source_assessment_generation_v1':
+                        event(stage,'skipped','Automatic comparison not selected; historical pinned input mode retained.');continue
+                    from code_engine.orchestration.pilot_assessment_generation import generate_comparison
+                    generated=generate_comparison(request,inclusion.export(),records)
+                    if generated['pairs'] and 'scientific_comparison_model' in request['model_stages']:
+                        from code_engine.orchestration.pilot_assessment_generation import comparison_model_payload,accept_comparison_proposal
+                        # Bind exact evidence in the model input; propositions do not
+                        # replace original quotations and coordinates.
+                        for p in generated['propositions']:
+                            p['source_packet_pin']=next({'path':str(r['packet'].resolve()),'sha256':file_hash(r['packet'])} for r in records if json.loads(r['core'].read_text())['ExperimentalObservationV3']['observation_id']==p['key'])
+                        payload=comparison_model_payload(request,generated)
+                        payload['input']['source_evidence']=[r for r in inclusion.export()['rows'] if r['scope_level']=='observation']
+                        raw=model('scientific_comparison_model','case_pairs',payload)
+                        generated=accept_comparison_proposal(generated,raw)
+                    pin=save('scientific_comparison_assessments.generated.json',generated)
+                    # Do not mutate the fingerprinted request. The derived request
+                    # is used only by the existing comparison consumer below.
+                    generated_comparison_pin={'path':str(pin.resolve()),'sha256':file_hash(pin)}
+                    value={'propositions':len(generated['propositions']),'pairs':len(generated['pairs']),'input_pin':generated_comparison_pin,'model_dispatch_configured':'scientific_comparison_model' in request['model_stages']}
                 elif stage=='shadow_alignment':
                     if request.get('scientific_comparison_profile') != 'legacy_shadow_v1':
                         from code_engine.orchestration.pilot_comparison import run_comparison
@@ -494,7 +547,8 @@ class PilotCaseExecutor:
                                   'native_records':{r['record_key'] if r.get('record_key') else str(i):file_hash(r['core']) for i,r in enumerate(all_records)},
                                   'linkage_and_projection':{str(p.relative_to(dest)):file_hash(p) for p in dest.rglob('*.json') if
                                       p.name.endswith(('_linkage_input.json','_linkage_outcome.json')) or p.name in ('projected_native_observations.json','projection_summary.json')}}
-                        comparison=run_comparison(request,inclusion.export(),all_records,bindings=upstream)
+                        comparison_request={**request,**({'scientific_comparison_assessments':generated_comparison_pin} if request.get('assessment_generation')=='native_source_assessment_generation_v1' else {})}
+                        comparison=run_comparison(comparison_request,inclusion.export(),all_records,bindings=upstream)
                         save('scientific_comparison.json',comparison)
                         from code_engine.orchestration.pilot_native_proposition_binding import bind_native_propositions
                         from code_engine.orchestration.pilot_identity_evidence import retained_binding_artifact,prepare_identity_evidence
@@ -515,7 +569,8 @@ class PilotCaseExecutor:
                         if comparison['input_state']['status']=='NOT_EVALUATED':
                             manifest.update(terminal_state='NOT_EVALUABLE',terminal_reason='B4_SEMANTIC_INPUT_UNAVAILABLE; no legacy lexical comparison substituted')
                             event(stage,'skipped','Missing pinned source-grounded semantic comparison input.',value)
-                            break
+                            if request.get('assessment_generation')!='native_source_assessment_generation_v1':break
+                            continue
                         event(stage,'executed','Source-bound provisional scientific comparison; formal L4 prerequisites preserved.',value)
                         continue
                     if not (self.backend.fixture and self.budget.offline and request['evidence_mode']=='authentic_seen_replay'):
@@ -556,6 +611,13 @@ class PilotCaseExecutor:
                     states=[p['terminal_state'] for p in pairs]
                     terminal=next((state for state in ('PROVISIONAL_CONTRADICTION','NO_CONTRADICTION_AFTER_COMPARISON','INSUFFICIENT_EVIDENCE','NOT_SUFFICIENTLY_COMPARABLE') if state in states),'NOT_EVALUABLE')
                     manifest.update(terminal_state=terminal,terminal_reason='Existing Shadow results; no scientific qualification or authority granted.');value={'pair_terminals':states,'case_terminal':terminal}
+                elif stage=='formal_qualification_dispatch':
+                    from code_engine.orchestration.pilot_formal_dispatch import dispatch_eligible
+                    formal_result=dispatch_eligible(request,comparison,records)
+                    save('formal_qualification_dispatch.json',formal_result)
+                    manifest['formal_dispatch_summary']=formal_result['stages']
+                    value=formal_result
+                    # stage executed means checks ran, not formal scientific admission.
                 elif stage=='hypothesis':
                     hypotheses=comparison['hypotheses'] if comparison is not None else [h for p in pairs for h in p['alignment']['hypotheses']];value={'hypotheses':hypotheses}
                     if comparison is not None:save('scientific_hypothesis_constraints.json',{'hypotheses':hypotheses,'abstentions':[{'pair_id':p['pair_id'],'reason':p.get('hypothesis_abstention_reason',p['reason'])} for p in comparison['pairs'] if not p['hypotheses']],'qualified_hypotheses':0,'scientific_authorization':False})
@@ -571,7 +633,7 @@ class PilotCaseExecutor:
             manifest.update(terminal_state=terminal,terminal_reason=type(e).__name__+':'+str(e))
             if active:event(active,'blocked' if isinstance(e,(BudgetStop,SeenBlocked)) else 'failed',manifest['terminal_reason'])
         done={s['stage'] for s in manifest['stages']}
-        for stage in STAGES[:-2]:
+        for stage in stages[:-2]:
             if stage not in done:event(stage,'skipped','Upstream terminal: '+str(manifest['terminal_reason']))
         if manifest['terminal_state'] is None:manifest.update(terminal_state='NOT_EVALUABLE',terminal_reason='No evaluable pair result.')
         if hasattr(self.backend,'coverage'):

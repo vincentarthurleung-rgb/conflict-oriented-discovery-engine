@@ -82,10 +82,17 @@ class ResearchRunner:
             client_identity()
         except Exception:
             blockers.append("FROZEN_ACQUISITION_TRANSPORT_RUNTIME_MISMATCH")
-        # Informational: these are scientific barriers, not permission to bypass.
+        # Read actual stage diagnostics when available. Readiness itself never
+        # evaluates a pair or creates a scientific authorization.
+        scientific = {"status":"NOT_EVALUATED", "native_review_verifier":"NOT_CONFIGURED"}
+        package_path=path/'scientific_package.json'
+        if package_path.is_file():
+            package=json.loads(package_path.read_text())
+            scientific["stages"]=package.get('run_manifest',{}).get('formal_dispatch_summary',{})
+            if scientific["stages"]: scientific["status"]="DIAGNOSTICS_AVAILABLE"
         return {"status": "READY_FOR_AUTHORIZED_ATTEMPT" if not blockers else "BLOCKED",
                 "blockers": blockers, "dependencies": dependencies(), "network_probes": 0, "model_sends": 0,
-                "formal_L3_L4": "BLOCKED_PENDING_SCIENTIFIC_QUALIFICATION",
+                "formal_L3_L4": scientific,
                 "production_activation": False}
 
     def execute(self, path, *, planning_only=False):
@@ -162,9 +169,15 @@ class ResearchRunner:
                     RunStore.event(path, stage["stage"],
                         {"executed": "COMPLETED", "failed": "FAILED", "blocked": "BLOCKED", "skipped": "NOT_EXECUTED"}[stage["status"]],
                         reason=stage["reason"], inputs={"scientific_stage_sha256": stage["stage_sha256"]})
-                for stage in ("eligible_L3", "eligible_L4"):
-                    RunStore.event(path, stage, "BLOCKED", reason="NO_FORMAL_SCIENTIFIC_ADMISSION; provisional outputs retained")
-                RunStore.event(path, "execution", "CANCELLED" if not cont() else "PARTIAL_WITH_BLOCKERS",
+                formal = package['run_manifest'].get('formal_dispatch_summary', {})
+                for level in ('L2_5', 'L3', 'L4'):
+                    outcome = formal.get(level)
+                    if outcome is None:
+                        outcome = {'diagnosis':'NOT_EVALUABLE', 'blockers':['UPSTREAM_TERMINAL_NO_FORMAL_INPUTS'], 'stage_status':'skipped'}
+                    status = {'executed':'COMPLETED','failed':'FAILED','blocked':'BLOCKED','skipped':'NOT_EXECUTED'}[outcome['stage_status']]
+                    RunStore.event(path, 'eligible_'+level, status, reason=outcome['diagnosis'], inputs=outcome)
+                all_executed = bool(formal) and all(formal.get(k,{}).get('diagnosis')=='ELIGIBLE_AND_EXECUTED' for k in ('L2_5','L3','L4'))
+                RunStore.event(path, "execution", "CANCELLED" if not cont() else "COMPLETED" if all_executed else "PARTIAL_WITH_BLOCKERS",
                                reason=package["terminal_state"] + ":" + package["reason"], outputs=[path / "scientific_package.json"])
                 return self.seal(path, budget=budget, downloads=ledger.snapshot())
             except Exception as error:

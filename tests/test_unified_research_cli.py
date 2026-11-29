@@ -117,7 +117,7 @@ def test_real_cli_scientific_adapters_and_source_gates(tmp_path, monkeypatch, ca
     assert stages["builder_v4"]["status"] == "executed", sci["reason"]
     assert stages["quality_v2"]["status"] == "executed", sci["reason"]
     assert stages["experimental_v3_core"]["status"] == "executed", sci["reason"]
-    assert report["stages"]["eligible_L4"]["status"] == "BLOCKED"
+    assert report["stages"]["eligible_L4"]["status"] == "NOT_EXECUTED"
     assert not report["scientific_authorization"] and report["execution_mode"] == "OFFLINE_TRANSPORT_REPLAY"
     assert sci["evidence_mode"] == "development_research_run"
     trace = json.loads(next(a["utf8"] for a in sci["artifacts"] if a["role"] == "semantic_intake_trace.json"))
@@ -151,7 +151,7 @@ def test_real_cli_scientific_adapters_and_source_gates(tmp_path, monkeypatch, ca
         "password":"Owner integration secret 123456!"}).status_code==302
     shown=client.get("/api/research-runs/"+delivery["item_id"])
     assert shown.status_code==200
-    assert shown.get_json()["report"]["stages"]["eligible_L4"]["status"]=="BLOCKED"
+    assert shown.get_json()["report"]["stages"]["eligible_L4"]["status"]=="NOT_EXECUTED"
     assert shown.get_json()["report"]["question"]=="androgen receptor affects skeletal muscle regeneration"
     app.extensions["atlas_db_engine"].dispose()
 
@@ -509,8 +509,9 @@ def test_nonempty_v3_retains_evidence_without_formal_admission(tmp_path, monkeyp
     assert coverage["observations_hydrated_or_replayed_unique"] > 0
     assert coverage["full_L0_L6_scientific_execution"] is False
     report = json.loads((run / "report.json").read_text())
-    assert report["stages"]["eligible_L3"]["status"] == "BLOCKED"
-    assert report["stages"]["eligible_L4"]["status"] == "BLOCKED"
+    assert report["stages"]["eligible_L3"]["reason"] == "NOT_EVALUABLE"
+    assert report["stages"]["eligible_L3"]["status"] == "NOT_EXECUTED"
+    assert report["stages"]["eligible_L4"]["status"] == "NOT_EXECUTED"
     assert report["scientific_authorization"] is False
     cores = list((run / "science").rglob("core.json"))
     assert cores, "Nonempty V3 must flow through the actual Core assembly and handoff adapter"

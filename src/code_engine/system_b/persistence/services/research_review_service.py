@@ -13,6 +13,8 @@ KIND = "development_research_run"
 RUBRIC = ("planning", "relevance", "facts", "control", "dose", "time", "measurement",
           "direction", "comparability", "evidence_support")
 LABELS = ("CORRECT", "PARTIAL", "INCORRECT", "NOT_ASSESSABLE")
+SCHEMA = {"id":"development_research_assessment_v2", "version":"2", "rubric":RUBRIC,"labels":LABELS,
+          "candidate_notes":"exact_report_candidate_revision_v1", "scientific_authority":False}
 
 def require_scope(session):
     flag = session.get(SystemSetting, "research_review_scope")
@@ -70,7 +72,7 @@ def detail(session, item_id, identity):
                                 Annotation.reviewer_user_id == user.user_id))
     events = [] if annotation is None else [json.loads(r.full_snapshot_json) for r in session.scalars(
         select(AnnotationEvent).where(AnnotationEvent.annotation_id == annotation.annotation_id).order_by(AnnotationEvent.new_revision))]
-    return {"report": payload, "rubric": RUBRIC, "labels": LABELS,
+    return {"report": payload, "candidate_revisions":{p['pair_id']:digest(p) for p in (payload.get('evidence_inventory',{}).get('comparison') or {}).get('pairs',[])}, "rubric": RUBRIC, "labels": LABELS,
             "assessment": annotation_to_dict(annotation) if annotation else None,
             "history": events, "scope": SCOPE}
 
@@ -90,8 +92,25 @@ def save_assessment(session, item_id, identity, payload):
     refs = payload.get("source_refs", [])
     allowed = {a["sha256"] for a in report.get("artifacts", [])}
     if not isinstance(refs, list) or any(r not in allowed for r in refs): raise ValueError("unbound_source_reference")
+    # Candidate notes are version-bound development corrections, never a review
+    # authority, mutated source assessment, or input to formal admission.
+    inventory=report.get("evidence_inventory", {})
+    candidates={}
+    for row in (inventory.get("observation_applicability") or {}).get("rows", []):
+        candidates[row['scope_identity']]=row['source_content_sha256']
+    for row in (inventory.get("comparison") or {}).get("pairs", []):
+        candidates[row['pair_id']]=digest(row)
+    corrections=payload.get("candidate_notes", [])
+    if not isinstance(corrections,list): raise ValueError("candidate_notes_list_required")
+    seen=set()
+    for note in corrections:
+        if (not isinstance(note,dict) or set(note)!={'candidate_id','source_revision_sha256','note'} or
+            note['candidate_id'] not in candidates or candidates[note['candidate_id']]!=note['source_revision_sha256'] or
+            not isinstance(note['note'],str) or not 1<=len(note['note'])<=20000 or note['candidate_id'] in seen):
+            raise ValueError("candidate_note_identity_or_revision_invalid")
+        seen.add(note['candidate_id'])
     fields = {"assessment_kind": "DEVELOPMENT_ASSESSMENT", "scores": scores, "source_refs": refs,
-              "report_sha256": item.source_hash, "scientific_authorization": False,
+              "candidate_notes":corrections, "report_sha256": item.source_hash, "scientific_authorization": False,
               "human_gold": False, "trusted_grounding": False}
     if any(payload.get(k) not in (None, False) for k in ("human_gold", "scientific_authorization", "trusted_grounding")):
         raise ValueError("development_assessment_cannot_grant_authority")
@@ -102,9 +121,10 @@ def save_assessment(session, item_id, identity, payload):
         current = Annotation(project_id=assignment.project_id, review_item_id=item_id, assignment_id=assignment.assignment_id,
                     reviewer_user_id=user.user_id, reviewer_username_snapshot=user.username,
                     reviewer_display_name_snapshot=user.display_name, reviewer_role_snapshot=user.role,
-                    namespace="test", schema_id="development_research_assessment_v1", schema_version="1",
-                    schema_hash=digest({"rubric": RUBRIC, "labels": LABELS}), revision=1)
+                    namespace="test", schema_id=SCHEMA["id"], schema_version=SCHEMA["version"],
+                    schema_hash=digest(SCHEMA), revision=1)
         session.add(current)
+    current.schema_id=SCHEMA["id"];current.schema_version=SCHEMA["version"];current.schema_hash=digest(SCHEMA)
     current.final_label = payload["final_label"]; current.notes = str(payload.get("notes", ""))[:20000]
     current.structured_fields_json = canonical(fields); current.status = "submitted"; current.review_disposition = "submitted"
     current.submitted_at = utcnow(); current.updated_at = utcnow()

@@ -15,7 +15,7 @@ DEFAULT_REVIEW_PROMPT = "runs/20261017_code_ai_first_scientific_review_shadow_se
 # Paths are explicit, bounded, and grouped by the effective caller they affect.
 DEPENDENCIES = {
     "executor_and_product": (
-        "orchestration/pilot_dependencies.py", "acquisition/pilot_corpus.py", "orchestration/pilot_runtime.py", "orchestration/pilot_case.py",
+        "orchestration/pilot_assessment_generation.py", "orchestration/pilot_formal_dispatch.py", "orchestration/pilot_dependencies.py", "acquisition/pilot_corpus.py", "orchestration/pilot_runtime.py", "orchestration/pilot_case.py",
         "orchestration/pilot_backend.py", "orchestration/pilot_linkage.py", "orchestration/pilot_inclusion.py", "orchestration/pilot_comparison.py", "orchestration/pilot_semantic_grounding.py", "orchestration/pilot_native_representation.py", "orchestration/pilot_native_proposition_binding.py", "orchestration/pilot_identity_evidence.py", "orchestration/pilot_hif_identity_verification.py", "orchestration/pilot_budget.py",
         "orchestration/pilot_model_cache.py", "orchestration/pilot_delivery.py", "orchestration/component_probe.py",
         "orchestration/pilot_dataset.py", "orchestration/pilot_replay.py",
@@ -68,6 +68,11 @@ DEPENDENCIES = {
     ),
     "review_shadow_alignment_context": (
         "discovery/ai_review_shadow.py", "discovery/lanes.py",
+        "context_attribution/claim_alignment/v2.py", "context_attribution/observation_semantics/models.py", "context_attribution/observation_semantics/projection.py",
+        "context_attribution/observation_semantics/identities.py", "context_attribution/conflict_candidate/contradiction_v2.py",
+        "context_attribution/conflict_candidate/qualification/service.py", "context_attribution/conflict_candidate/qualification/models.py",
+        "context_attribution/conflict_candidate/qualification/validation.py", "context_attribution/conflict_candidate/qualification/identities.py",
+        "context_attribution/context_difference/entry_gate/models.py", "context_attribution/context_difference/entry_gate/service.py", "context_attribution/context_difference/entry_gate/identities.py",
         "context_attribution/claim_alignment/scientific_proposition_v1_candidate.py",
         "context_attribution/claim_alignment/granularity.py", "context_attribution/layer_identity.py",
         "context_attribution/context_difference/models.py",

@@ -140,7 +140,9 @@ class ExistingStagesBackend:
  def input_upper_bound(self,stage,payload):
   m=self.pricing[stage];model=m['model']
   if stage=='source_grounded_linkage':return len(canonical_json(payload['prepared_request']['body']).encode())+1024
-  if stage in ('builder_v4','quality_v2'):body={**payload,'max_tokens':m['max_output_tokens']}
+  if stage in ('scientific_inclusion_model','scientific_comparison_model'):
+   body={'model':model,'messages':[{'role':'system','content':payload['prompt']},{'role':'user','content':canonical_json(payload['input'])}],'response_format':{'type':'json_object'},'max_tokens':m['max_output_tokens']}
+  elif stage in ('builder_v4','quality_v2'):body={**payload,'max_tokens':m['max_output_tokens']}
   elif stage=='experimental_v3_core':
    body,_,_=self.prepare_v3_request(payload,model=model,max_output_tokens=m['max_output_tokens'])
   else:body={'model':model,'messages':[{'role':'system','content':payload['prompt']},{'role':'user','content':canonical_json({'packet':payload['packet'],'core':payload['core']})}],'response_format':{'type':'json_object'},'max_tokens':m['max_output_tokens']}
@@ -160,6 +162,8 @@ class ExistingStagesBackend:
   elif stage=='source_grounded_linkage':
    body=copy.deepcopy(payload['prepared_request']['body'])
    if provider.casefold()!='deepseek' or body['model']!=model or body['max_tokens']!=max_output_tokens:raise ValueError('linkage_prepared_model_configuration_mismatch')
+  elif stage in ('scientific_inclusion_model','scientific_comparison_model'):
+   body={'model':model,'messages':[{'role':'system','content':payload['prompt']},{'role':'user','content':canonical_json(payload['input'])}],'response_format':{'type':'json_object'}}
   elif stage=='ai_review':
    if provider.casefold()!='openai':raise ValueError('GPT_scientific_review_provider_must_be_separate')
    body={'model':model,'messages':[{'role':'system','content':payload['prompt']},{'role':'user','content':canonical_json({'packet':payload['packet'],'core':payload['core']})}],'response_format':{'type':'json_object'}}
@@ -184,6 +188,12 @@ class ExistingStagesBackend:
   receipt=self.response_usage(stage,raw,provider=provider,model=model)
   return self.derive_response(stage,payload,raw,request_body=body),receipt
  def derive_response(self,stage,payload,raw,*,request_body=None):
+  if stage in ('scientific_inclusion_model','scientific_comparison_model'):
+   try:
+    choice=raw['choices'][0];content=choice['message']['content']
+    if choice['finish_reason']!='stop' or not isinstance(content,str) or not content.strip():raise ValueError('empty_or_incomplete_semantic_response')
+    return json.loads(content)
+   except (ValueError,KeyError,IndexError,TypeError) as error:raise ValueError('invalid_source_assessment_model_response:'+str(error)) from error
   if stage=='source_grounded_linkage' and (not raw.get('choices') or raw['choices'][0].get('finish_reason')!='stop'):
    return {'incomplete':{'reason':'linkage_provider_response_not_complete','raw_provider_response':raw},'records':[]}
   if stage=='experimental_v3_core':

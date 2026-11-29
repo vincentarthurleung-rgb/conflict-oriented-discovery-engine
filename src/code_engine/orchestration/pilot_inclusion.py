@@ -26,7 +26,7 @@ def read_pin(pin):
 
 
 def question_identity(request):
- return content_hash({k:request.get(k) for k in ('case_id','question','scope','case_design_sha256')})
+ return content_hash({k:request.get(k) for k in ('case_id','question','scope','case_design_sha256')} | ({'scientific_scope':request['scientific_scope']} if 'scientific_scope' in request else {}) | ({'unresolved_scientific_scope':request['unresolved_scientific_scope']} if 'unresolved_scientific_scope' in request else {}))
 
 
 def input_identity(request):
@@ -80,8 +80,9 @@ def frozen_intake(request):
 class InclusionLedger:
  def __init__(self,request):
   self.request=request;self.question_id=question_identity(request);self.rows=[];self.assessments=[];self.input_error=None
-  self.criteria={k:v for k,v in request.get('scope',{}).items() if k in DIMENSIONS and isinstance(v,str) and v}
-  self.unsupported_scope_fields=[k for k,v in request.get('scope',{}).items() if isinstance(v,str) and v and k not in DIMENSIONS and k not in {'direction','component_test','endpoint_boundary','fixture'}]
+  criteria_scope=request.get('scientific_scope',request.get('scope',{}))
+  self.criteria={k:v for k,v in criteria_scope.items() if k in DIMENSIONS and isinstance(v,str) and v}
+  self.unsupported_scope_fields=[k for k,v in criteria_scope.items() if isinstance(v,str) and v and k not in DIMENSIONS and k not in {'direction','component_test','endpoint_boundary','fixture'}]
   if request.get('scientific_inclusion_assessments'):
    try:
     packet=read_pin(request['scientific_inclusion_assessments'])
@@ -95,7 +96,7 @@ class InclusionLedger:
  def decide(self,source,*,scope_level='paper',scope_identity=None,observation=None):
   article_path=source.get('article_path');available=bool(article_path and Path(article_path).is_file())
   identity=source.get('identity',{});expected=(source.get('binding') or {}).get('source_sha256')
-  base={**AUTHORITY,'schema_version':VERSION,'question_identity':self.question_id,'case_id':self.request['case_id'],'frozen_question':self.request['question'],'scope':deepcopy(self.request.get('scope',{})),'case_design_sha256':self.request.get('case_design_sha256'),'frozen_semantic_intake_ref':self.request.get('frozen_semantic_intake'),'frozen_search_plan_ref':self.request.get('frozen_search_plan'),'query_source_provenance':{'query_ids':source.get('query_ids',[]),'retrieval_reason':source.get('retrieval_reason'),'source_work_id':source.get('exposure_work_id')},'source_identity':identity,'source_content_sha256':expected,'source_artifact':str(Path(article_path).resolve()) if available else None,'scope_level':scope_level,'scope_identity':scope_identity or identity.get('pmcid') or identity.get('pmid'),'source_access_state':source.get('access_state','available' if available else 'unavailable'),'retrieval_eligibility':source.get('retrieval_eligibility','candidate_for_inspection_not_scientific_inclusion'),'decision':'UNCERTAIN','assessment_state':'NOT_YET_ASSESSED','reason':'No exact source-grounded applicability assessment; retained for review/processing','producer':VERSION,'decision_authority':'AI_PROVISIONAL_APPLICABILITY_ONLY','independent_scientific_verification':False,'question_domain_not_paper_domain':True,'paper_domain':'UNKNOWN','study_design':None,'experiment_context':None,'dimension_assessments':[],'evidence_spans':[],'source_assessment_origin':None,'confidence':None,'uncertainty':['No independent review or formal reuse authority'],'policy_identity':VERSION,'extraction_success_inferred':False,'unsupported_scope_fields':self.unsupported_scope_fields}
+  base={**AUTHORITY,'schema_version':VERSION,'question_identity':self.question_id,'case_id':self.request['case_id'],'frozen_question':self.request['question'],'scope':deepcopy(self.request.get('scope',{})),'case_design_sha256':self.request.get('case_design_sha256'),'frozen_semantic_intake_ref':self.request.get('frozen_semantic_intake'),'frozen_search_plan_ref':self.request.get('frozen_search_plan'),'query_source_provenance':{'query_ids':source.get('query_ids',[]),'retrieval_reason':source.get('retrieval_reason'),'source_work_id':source.get('exposure_work_id')},'source_identity':identity,'source_content_sha256':expected,'source_artifact':str(Path(article_path).resolve()) if available else None,'scope_level':scope_level,'scope_identity':scope_identity or identity.get('pmcid') or identity.get('pmid'),'source_access_state':source.get('access_state','available' if available else 'unavailable'),'retrieval_eligibility':source.get('retrieval_eligibility','candidate_for_inspection_not_scientific_inclusion'),'decision':'UNCERTAIN','assessment_state':'NOT_YET_ASSESSED','reason':'No exact source-grounded applicability assessment; retained for review/processing','producer':VERSION,'decision_authority':'AI_PROVISIONAL_APPLICABILITY_ONLY','independent_scientific_verification':False,'question_domain_not_paper_domain':True,'paper_domain':'UNKNOWN','study_design':None,'experiment_context':None,'dimension_assessments':[],'evidence_spans':[],'source_assessment_origin':None,'confidence':None,'uncertainty':['No independent review or formal reuse authority'],'policy_identity':VERSION,'extraction_success_inferred':False,'unsupported_scope_fields':self.unsupported_scope_fields,'unresolved_question_scope':self.request.get('unresolved_scientific_scope',{})}
   if observation:
    base.update(study_design={'source_raw':observation['experiment'].get('experimental_design_raw'),'design_type_as_recorded':observation['experiment'].get('design_type'),'normalization_status_as_recorded':observation['experiment'].get('design_normalization_status'),'classification_not_added_by_inclusion':True},experiment_context=deepcopy(observation['experiment']),measurement_as_recorded=deepcopy(observation['measurement']),observed_result_as_recorded=deepcopy(observation['observation']))
   matches=[a for a in self.assessments if a.get('source_identity')==identity and a.get('scope_level')==scope_level and a.get('scope_identity')==base['scope_identity']]
@@ -131,8 +132,8 @@ class InclusionLedger:
      if d['question_value']!=self.criteria[k] or d['assessment'] not in ('SUPPORTED','MISMATCH','UNKNOWN'):raise ValueError('inclusion_dimension_question_binding_mismatch')
      if d['assessment']!='UNKNOWN' and (not d.get('source_value') or not d.get('evidence_refs') or not set(d['evidence_refs'])<=evidence.keys()):raise ValueError('inclusion_dimension_exact_evidence_required')
     states={d['dimension']:d['assessment'] for d in dims}
-    decision='EXCLUDED' if 'MISMATCH' in states.values() else 'INCLUDED' if self.criteria and not self.unsupported_scope_fields and all(states.get(k)=='SUPPORTED' for k in self.criteria) else 'UNCERTAIN'
-    base.update(decision=decision,assessment_state='ASSESSED',reason=a['reason'],dimension_assessments=deepcopy(dims),evidence_spans=list(evidence.values()),source_assessment_origin=a['producer'],uncertainty=a.get('uncertainty',[])+['Source applicability assessment is not independent scientific validation'],confidence=a.get('confidence'),context_semantics=a.get('context_semantics',{}))
+    decision='EXCLUDED' if 'MISMATCH' in states.values() else 'INCLUDED' if self.criteria and not self.unsupported_scope_fields and not self.request.get('unresolved_scientific_scope') and all(states.get(k)=='SUPPORTED' for k in self.criteria) else 'UNCERTAIN'
+    base.update(decision=decision,assessment_state='ASSESSED',reason=a['reason'],dimension_assessments=deepcopy(dims),evidence_spans=list(evidence.values()),source_assessment_origin=a['producer'],uncertainty=a.get('uncertainty',[])+['Source applicability assessment is not independent scientific validation'],confidence=a.get('confidence'),context_semantics=a.get('context_semantics',{}),source_fields=a.get('source_fields',{}),observation_sha256=a.get('observation_sha256'),core_sha256=a.get('core_sha256'),transformation_version=a.get('transformation_version'))
     # Outcome, significance and identity are neither criteria nor authorization.
    else:base['reason']='No exact decision at this scope; paper inclusion is not inherited'
   except (ValueError,KeyError,TypeError,IndexError,OSError) as error:

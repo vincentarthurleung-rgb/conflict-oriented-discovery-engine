@@ -1,5 +1,39 @@
 # 单 Case 最少操作手册
 
+## 2026-11-29 B3/B4 与资格分派更新
+
+本次变更保留统一 `python -m code_engine.cli.research run`。运行顺序新增：
+
+1. 官方元数据的早期相关性筛查（EARLY_METADATA_RELEVANCE），只决定检索候选，不授予科学适用性。
+2. 实际 V3 hydration/Core handoff 后的 `observation_applicability`：逐观察绑定原问题、原文 SHA-256、Native ID、Core hash、原文坐标及变换版本。分组窗口使用已有映射器，不能把窗口坐标直接当来源坐标。原文失败立即停止依赖阶段。
+3. `scientific_comparison_generation` 自动枚举受 `max-pairs` 限制的候选对，输出八轴、原文证据、明确 UNKNOWN 及条件差异，再交原 `pilot_comparison.run_comparison` 验证。自然语言问题仍来自已冻结 intake，Owner 不必手写论文对。
+4. `formal_qualification_dispatch` 重新执行原 Core admission，符合资格时调用已有 v2 alignment、direction signal、candidate qualification 和 L4 context-entry 服务；报告每对和各阶段实际诊断。
+
+默认 B3/B4 生成不发新模型请求。它只恢复抽取字段中可逐字核验的值，**不能自动理解任意改写或认定科学同义**。无法确认的字段保持 UNKNOWN，不将缺词当科学排除，不依据结果方向选对。需要语义候选评估时，未来可在全新 `configure` 中显式选用：
+
+- `--enable-source-applicability-model` → 独立预算模型项 `scientific_inclusion_model`。
+- `--enable-scientific-comparison-model` → 独立预算模型项 `scientific_comparison_model`。
+
+这两个选项默认关闭，只生成配置，不产生批准。必须重新审阅模型、价格证明、输入/输出限额、总 dispatch/费用后，对**新配置**单独授权；旧批准不增加模型项。执行继续复用 Case ModelBudget、精确原始响应缓存、取消/恢复及未知请求阻断。模型仅能提出有引用的来源字段/语义候选，不能签发正式资格或冲突。不得复用历史 FMNT/十 Case 授权。499 个成功全文的 Case 总上限与独立深处理上限不变。
+
+诊断与原阶段状态映射：
+
+| 诊断 | 阶段状态 | 含义 |
+|---|---|---|
+| ELIGIBLE_AND_EXECUTED | COMPLETED | 对应既有服务实际执行；不是最终科学确认 |
+| BLOCKED_MISSING_EVIDENCE | BLOCKED | 锚点、对照方向、上下文或其他证据不足 |
+| BLOCKED_SCIENTIFIC_QUALIFICATION | BLOCKED | 来源/命题/测量或 Core 资格不满足 |
+| BLOCKED_AUTHORIZATION | BLOCKED | 原 admission、独立科学审核或正式权限未满足 |
+| NOT_EVALUABLE | NOT_EXECUTED | 没有可评价输入，不能当零结果 |
+| EXECUTION_FAILED | FAILED | 实际执行/验证失败，保留原始结果 |
+
+`report` 的 evidence_inventory 及隔离 Atlas Research Run 页面显示 B3 每条来源、B4 八轴和原文、正式资格/执行诊断。Owner 可对观察或论文对提交版本绑定的纠错备注；它们进入已有 Annotation、revision、AnnotationEvent 和 audit history，仍是 DEVELOPMENT_ASSESSMENT，不改写证据，也不进入科学资格输入。
+
+**尚不能宣布完整正式科研链修复完成。** 当前 `normalization/experimental_admission.py` 明确未配置 Native V3 的可信独立科学审核 verifier；`adjudicate_pair_staging` 的权限为 staging_only，始终不能确认正式冲突。当前连接验证到已有 L3 服务及 L4 context-entry；缺少通用权威 context producer、经过独立审核的 L4b/解释依据与生产 final adjudication 绑定时，会停在该边界。不能用 Owner 开发备注、模型 MATCH、现有测试合同或假 grounding 解锁。完整正式 L4 执行与独立科学审核后的续接仍待完成；本次不部署或签发科学权限。
+
+历史封存运行继续使用其原 stage contract；本次自动路径用 `case_stages_v6`，不会回写旧 v5 包。旧手册快照与历史测试计数保留在下面；当前具体证据以本次修复报告和原始日志为准。
+
+
 ## 2026-11-17 续接更新
 
 - configure 新增 --enable-source-linkage：默认不启用；只有新配置包含 source_grounded_linkage 模型项且另行批准后，执行器才可调用既有候选模型阶段。仍需真实 V3 lineage、组件和原文证据通过原 preflight；输出只做 provisional 候选评估，materialized_links=0，不授予 trusted grounding 或正式 Core/L3/L4 权威。旧配置/批准不自动增加请求。

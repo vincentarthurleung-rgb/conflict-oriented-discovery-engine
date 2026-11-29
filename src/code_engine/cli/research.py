@@ -47,6 +47,10 @@ def build_parser():
     s.add_argument("--max-attempts", type=int, choices=(1,2), default=1)
     s.add_argument("--enable-source-linkage", action="store_true",
         help="Include separately budgeted existing source-grounded linkage proposals; requires eligible V3 lineage, grants no formal admission")
+    s.add_argument("--enable-source-applicability-model", action="store_true",
+        help="Explicitly include separately budgeted B3 observation applicability candidates; grants no scientific authority")
+    s.add_argument("--enable-scientific-comparison-model", action="store_true",
+        help="Explicitly include separately budgeted eight-axis B4 candidate assessments; not formal qualification")
     s = sub.add_parser("authorize", help="Explicitly approve a supplied single-case model/pricing config, separately from run flags")
     s.add_argument("--execution-config", type=Path, required=True)
     s.add_argument("--confirm-model-spend", action="store_true", required=True)
@@ -111,6 +115,8 @@ def main(argv=None):
             stages = ["planner", "builder_v4", "quality_v2", "experimental_v3_core"]
             if args.enable_source_linkage:
                 stages.append("source_grounded_linkage")
+            if args.enable_source_applicability_model: stages.append("scientific_inclusion_model")
+            if args.enable_scientific_comparison_model: stages.append("scientific_comparison_model")
             cfg = {"kind": "owner_authorized_model_budget", "case_id": args.case_id,
                 "total_cap_usd": args.model_budget_usd, "case_cap_usd": args.model_budget_usd,
                 "max_request_usd": args.max_request_usd, "max_dispatches": args.max_dispatches, "max_attempts": args.max_attempts,

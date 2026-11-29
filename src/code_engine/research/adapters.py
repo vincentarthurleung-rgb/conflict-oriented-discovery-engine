@@ -83,7 +83,10 @@ def make_catalog(case_root, run, request, frozen, controls, *, offline, metadata
         if secondary and not any(matches(t) for t in secondary):
             return {"eligible": None, "reason": "endpoint_or_context_not_established_from_metadata; retained unresolved"}
         return {"eligible": True, "reason": "Frozen primary and endpoint/context metadata match; comparability NOT inferred"}
-    corpus = PilotCorpus(run / "corpus.sqlite", seen=registry, client=client, relevance=relevance,
+    def early_relevance(frozen_case, meta):
+        return {**relevance(frozen_case,meta), 'assessment_level':'EARLY_METADATA_RELEVANCE',
+                'observation_scientific_applicability':'NOT_EVALUATED', 'scientific_authorization':False}
+    corpus = PilotCorpus(run / "corpus.sqlite", seen=registry, client=client, relevance=early_relevance,
                          acquire=capped, min_interval=0 if offline else .34)
     catalog = ResearchCatalog(corpus, {request["case_id"]: frozen}, execute_authorized=not offline,
                               continue_work=cont, max_deep_papers=controls["max_deep_papers"])
@@ -134,6 +137,8 @@ def frozen_scientific_inputs(run, request):
 def execute_modern(run, request, budget, catalog, registry, transport, *, frozen_inputs=None):
     frozen_inputs = frozen_inputs or frozen_scientific_inputs(run, request)
     pricing = {s: budget.models[s] for s in ("builder_v4", "quality_v2", "experimental_v3_core")}
+    for stage in ('scientific_inclusion_model','scientific_comparison_model'):
+        if stage in budget.models: pricing[stage] = budget.models[stage]
     if "source_grounded_linkage" in budget.models:
         pricing["source_grounded_linkage"] = budget.models["source_grounded_linkage"]
     backend = ExistingStagesBackend(repository=Path(__file__).resolve().parents[3], catalog=catalog,
@@ -144,6 +149,14 @@ def execute_modern(run, request, budget, catalog, registry, transport, *, frozen
     # PilotCaseExecutor consumes exactly the same pinned intake schema.
     from code_engine.orchestration.pilot_model_cache import SourceModelCache
     modern.update(frozen_inputs)
+    intake = json.loads(Path(frozen_inputs['frozen_semantic_intake']['path']).read_text())['research_intent']
+    modern['scientific_scope'] = {}
+    modern['unresolved_scientific_scope'] = {}
+    for dimension, key in (('intervention','primary_entities'),('endpoint','outcome_entities'),('biological_system','context_terms')):
+        values = intake.get(key, [])
+        if len(values) == 1 and isinstance(values[0], str) and values[0].strip(): modern['scientific_scope'][dimension] = values[0]
+        else: modern['unresolved_scientific_scope'][dimension]={'state':'UNKNOWN_OR_AMBIGUOUS','intake_values':values}
+    modern['assessment_generation'] = 'native_source_assessment_generation_v1'
     package = PilotCaseExecutor(run / "science", registry, budget, backend,
         model_cache=SourceModelCache(run.parents[1] / "shared_model_cache")).run(modern)
     return package

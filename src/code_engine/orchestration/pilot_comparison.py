@@ -268,13 +268,21 @@ def build_propositions(request, ledger, records, *, bindings):
                                'producer': raw.get('producer'), 'semantic_assessments_are_not_model_extraction': True}
 
 
+def publication_identity_distinct(a,b):
+    """Publication identity only; never a claim of cohort independence."""
+    from code_engine.corpus.identity import normalize_doi
+    if a.get('doi') and b.get('doi') and normalize_doi(a['doi'])==normalize_doi(b['doi']): return False
+    if a.get('pmid') and b.get('pmid') and str(a['pmid'])==str(b['pmid']): return False
+    if a.get('pmcid') and b.get('pmcid') and a['pmcid'].upper()==b['pmcid'].upper(): return False
+    if all(p.get(k) for p in (a,b) for k in ('pmid','pmcid')): return True
+    return None
+
+
 def compare_pair(a, b, assessment=None):
     """Direction follows alignment and comparator checks, never establishes identity."""
-    independent = None
     ia, ib = a['publication'], b['publication']
-    if ia.get('pmid') and ib.get('pmid') and ia.get('pmcid') and ib.get('pmcid'):
-        independent = ia['pmid'] != ib['pmid'] and ia['pmcid'] != ib['pmcid']
-    result = {**AUTHORITY, 'evidence_origin': 'SOFTWARE_FIXTURE' if a.get('provenance') == b.get('provenance') == 'SOFTWARE_FIXTURE' else 'source_bound_Work_provisional', 'pair_id': content_hash([a['proposition_identity'], b['proposition_identity']]),
+    independent = publication_identity_distinct(ia,ib)
+    result = {**AUTHORITY, 'evidence_origin': 'SOFTWARE_FIXTURE' if a.get('provenance') == b.get('provenance') == 'SOFTWARE_FIXTURE' else 'source_bound_generated_candidate' if a.get('provenance','').startswith('native_source_assessment_generation_v1') else 'source_bound_Work_provisional', 'pair_id': content_hash([a['proposition_identity'], b['proposition_identity']]),
         'proposition_keys': [a['key'], b['key']], 'proposition_identities': [a['proposition_identity'], b['proposition_identity']],
         'publication_group': sorted({ia.get('pmcid'), ib.get('pmcid')} - {None}),
         'independent_publications': independent, 'shared_experiment': independent is False and
@@ -308,7 +316,7 @@ def compare_pair(a, b, assessment=None):
             semantic_role='compatibility_qualifier' if axis.dimension in ('system', 'conditions') else 'proposition_critical',
             compatibility_state=mapping[axis.decision], reason=axis.reason).model_dump(mode='json')
         result['axes'].append({**axis.model_dump(mode='json'), 'existing_dimension_contract': diagnostic,
-                              'assessment_authority': 'Work_provisional_only_not_formal_identity'})
+                              'assessment_authority': 'source_bound_provisional_only_not_formal_identity'})
     byaxis = {x.dimension: x.decision for x in assessment.axes}
     # Exact identity cannot be inferred merely from the presence of common names.
     facet_axis = {'biological_entity': 'entity', 'intervention': 'factor', 'contrast': 'focal_contrast',
@@ -433,6 +441,7 @@ def run_comparison(request, ledger, records, *, bindings):
     if limit is not None and (type(limit) is not int or limit < 0): raise ValueError('invalid_max_pairs')
     pairs = []
     for a, b in combinations(props, 2):
+        if request.get('assessment_generation') and publication_identity_distinct(a['publication'],b['publication']) is not True: continue
         if limit is not None and len(pairs) >= limit: break
         decision = decisions.get(frozenset((a['key'], b['key'])))
         if decision and decision.left != a['key']: a, b = b, a
@@ -454,7 +463,7 @@ def run_comparison(request, ledger, records, *, bindings):
         'unresolved_pairs': sum(p['qualification'] in ('INSUFFICIENT_EVIDENCE', 'NOT_EVALUATED') for p in pairs),
         'qualified_hypotheses': 0, 'provisional_hypotheses': len(hypotheses), 'formal_contradictions': 0}
     return {**AUTHORITY, 'schema_version': VERSION, 'input_state': state, 'question_identity': question_identity(request),
-        'consumption_role': 'optional_Work_review_suggestions; no initial directional discovery authority',
+        'consumption_role': 'source_bound_generated_assessment_candidates; no initial directional discovery authority' if request.get('assessment_generation') else 'optional_Work_review_suggestions; no initial directional discovery authority',
         'bindings': bindings, 'propositions': props, 'pairs': pairs, 'publication_dependencies': groups,
         'denominators': counts, 'hypotheses': hypotheses, 'formal_authority_blockers': FORMAL_BLOCKERS,
         'dependence_inventory': [{'publication': pmc,
@@ -466,7 +475,8 @@ def run_comparison(request, ledger, records, *, bindings):
             'unreported_experiment_scope_count': sum(p['experiment_identity'] is None for p in props if p['publication']['pmcid'] == pmc)}
             for pmc in publications],
         'validation_requirements': [r for h in hypotheses for r in h['validation_requirement_records']],
-        'coverage': {'pair_capacity': limit, 'unprocessed_pair_count': len(props)*(len(props)-1)//2-len(pairs), 'semantic_assessments_supplied': len(assessments), 'independent_pair_assessments_executed': sum(
+        'coverage': {'pair_capacity': limit, 'unprocessed_pair_count': len(props)*(len(props)-1)//2-len(pairs),
+            'unprocessed_pair_count_includes_non_cross_publication_exclusions':bool(request.get('assessment_generation')), 'semantic_assessments_supplied': len(assessments), 'independent_pair_assessments_executed': sum(
             p['independent_publications'] is True and bool(p['axes']) for p in pairs),
             'not_evaluated_pairs': sum(p['qualification'] == 'NOT_EVALUATED' for p in pairs),
             'full_L0_L6_scientific_execution': False, 'independent_biological_validation': False,
