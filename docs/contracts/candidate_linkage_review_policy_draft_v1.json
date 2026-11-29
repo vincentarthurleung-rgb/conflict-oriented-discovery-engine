@@ -1,0 +1,26 @@
+{
+  "policy_id": "candidate_linkage_review_policy_draft_v1",
+  "version": "0.1.0-draft",
+  "status": "DRAFT_NOT_APPROVED",
+  "approved_for_human_use": false,
+  "permitted_execution": "SOFTWARE_FIXTURE_STAGING_ONLY",
+  "decision_semantics": {
+    "ACCEPT": "The reviewer considers this exact source-bound candidate relation supported within the explicitly stated scope. A review record only, never issuance.",
+    "REJECT": "The reviewer judges this proposed relation unsupported or incorrectly bound, and gives an evidence-bound reason.",
+    "ABSTAIN": "The reviewer declines a substantive judgment, for example because of expertise, independence, conflict or unavailable evidence. Neither acceptance nor rejection.",
+    "UNCERTAIN": "The reviewer engaged with the evidence but cannot resolve its scientific ambiguity. A substantive unresolved assessment, distinct from declining to judge."
+  },
+  "uncertain_semantics_status": "EXPLICIT_DRAFT_MEANING_FOR_SOFTWARE_FIXTURES_NOT_APPROVED_FOR_HUMAN_REVIEW",
+  "default_state": "PENDING_REVIEW",
+  "abstain_to_uncertain_mapping": false,
+  "review_requires": ["exact_candidate_and_source_binding", "scientific_scope", "evidence_bound_justification", "appropriate_Atlas_assignment", "instruction_acknowledgement"],
+  "authority_defaults": {
+    "validated_source_grounded": false,
+    "materializable": false,
+    "machine_reuse_authorized": false,
+    "scientific_authorization": false,
+    "human_gold": false
+  },
+  "trusted_issuance": "NOT_IMPLEMENTED_NOT_APPROVED",
+  "gold_eligible": false
+}

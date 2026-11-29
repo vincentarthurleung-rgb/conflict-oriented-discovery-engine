@@ -1,0 +1,32 @@
+{
+  "case_id": "CASE01_QUERCETIN_HEPG2_VIABILITY",
+  "query": "研究槲皮素对 HepG2 细胞活力的影响。自主检索相关论文，提取实验条件、处理剂量、时间、测量方法、对照及结果，比较跨论文科学证据，分析潜在条件差异，生成带有来源约束的研究报告，交付 System B 供我审核。",
+  "max_downloads": 499,
+  "max_deep_papers": 20,
+  "max_pairs": 100,
+  "model_execution_authorized": false,
+  "network_execution_authorized": false,
+  "preparation_run": "20261115T143400_8e5b8c23f3de",
+  "preparation_status": "BLOCKED",
+  "real_pilot_readiness": {
+    "status": "BLOCKED",
+    "blockers": [
+      "AUTHORIZATION_REQUIRED",
+      "MODEL_EXECUTION_DISABLED",
+      "NETWORK_DISABLED",
+      "OFFLINE_ONLY",
+      "DEEPSEEK_CREDENTIAL_MISSING",
+      "FROZEN_PLAN_NOT_READY"
+    ],
+    "dependencies": {
+      "SQLAlchemy": "2.0.49",
+      "alembic": "1.18.5",
+      "Flask": "3.1.2",
+      "pydantic": "2.12.4"
+    },
+    "network_probes": 0,
+    "model_sends": 0,
+    "formal_L3_L4": "BLOCKED_PENDING_SCIENTIFIC_QUALIFICATION",
+    "production_activation": false
+  }
+}

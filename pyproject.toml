@@ -7,8 +7,18 @@ name = "conflict-oriented-discovery-engine"
 version = "4.0.0a0"
 description = "Package-oriented conflict discovery research software"
 requires-python = ">=3.10"
+dependencies = [
+  "pydantic>=2.10,<3", "httpx>=0.27,<1", "requests>=2.31,<3",
+  "Flask>=3.1,<4", "SQLAlchemy>=2.0,<3", "alembic>=1.13,<2",
+  "PyYAML>=6,<7", "networkx>=3.2,<4", "numpy>=1.24,<3",
+  "biopython>=1.83,<2", "openai>=1.50,<3", "pypdf>=5,<7",
+]
+
+[project.scripts]
+code-research = "code_engine.cli.research:main"
 
 [project.optional-dependencies]
+dev = ["pytest>=8,<9"]
 lincs = ["numpy>=1.24", "h5py>=3.8"]
 lincs-columnar = ["duckdb>=0.10", "pyarrow>=14"]
 

@@ -12,6 +12,7 @@ from typing import Any
 DEFINITIONS_DIR = Path(__file__).parent / "definitions"
 
 ITEM_TYPE_SCHEMA_MAP = {
+    "source_grounding_linkage_candidate": "candidate_linkage_review_draft_v1",
     "ai_provisional_pair_review": "ai_provisional_case_attempt_v2",
     "ai_provisional_case_review": "ai_provisional_case_attempt_v2",
     "ai_provisional_case_attempt": "ai_provisional_case_attempt_v1",

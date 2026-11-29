@@ -83,3 +83,9 @@ system_b_replays/
 system_b_inputs/
 data/system_a_snapshots/
 reference_inputs/
+
+# Isolated research CLI runtime and local development outputs
+.venv-research/
+research_runs/
+
+.venv-research313/

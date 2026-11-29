@@ -30,9 +30,10 @@ def validate_case_package(p):
     if p.get('schema_version')=='ai_provisional_review_package_v1':return validate_review_package(p)
     ShadowAuthority.model_validate({k:p[k] for k in ShadowAuthority.model_fields})
     if p.get('schema_version')!='ai_provisional_case_attempt_v1' or p.get('terminal_state') not in CASE_TERMINALS:raise ValueError('invalid_case_attempt_terminal')
-    if p.get('evidence_mode') not in ('authentic_seen_replay','authorized_new_pilot'):raise ValueError('synthetic_or_unknown_case_mode')
+    if p.get('evidence_mode') not in ('authentic_seen_replay','authorized_new_pilot','development_research_run'):raise ValueError('synthetic_or_unknown_case_mode')
     if content_hash({k:v for k,v in p.items() if k!='package_sha256'})!=p.get('package_sha256'):raise ValueError('case_package_hash_mismatch')
     m=p['run_manifest']
+    if p['evidence_mode']=='development_research_run' and m.get('scope',{}).get('review_scope')!='DEVELOPMENT_RESEARCH_RUN':raise ValueError('development_scope_required')
     if m['case_id']!=p['case_id'] or m['terminal_state']!=p['terminal_state'] or m['sources']!=p['sources'] or m['question']!=p['question'] or m['terminal_reason']!=p['reason']:raise ValueError('case_manifest_binding_mismatch')
     previous=m['input_sha256'];stage_names=[]
     for s in m['stages']:

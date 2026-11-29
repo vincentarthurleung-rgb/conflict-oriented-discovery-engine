@@ -1,0 +1,149 @@
+{
+  "schema_id": "candidate_linkage_review_draft_v1",
+  "version": "0.1.0-draft",
+  "status": "DRAFT_NOT_APPROVED",
+  "title": "候选链接审核 · SOFTWARE_FIXTURE staging",
+  "description": "A candidate-level record, not a case judgment or scientific authorization. Policy is DRAFT_NOT_APPROVED.",
+  "applicable_item_types": [
+    "source_grounding_linkage_candidate"
+  ],
+  "fields": [
+    {
+      "field_id": "final_label",
+      "label": "本候选决定",
+      "type": "single_choice",
+      "required": true,
+      "allowed_values": [
+        "ACCEPT",
+        "REJECT",
+        "ABSTAIN",
+        "UNCERTAIN"
+      ],
+      "gold_field": false
+    },
+    {
+      "field_id": "justification",
+      "label": "证据绑定理由",
+      "type": "long_text",
+      "required": true,
+      "gold_field": false
+    },
+    {
+      "field_id": "scientific_scope",
+      "label": "适用实验与科学范围",
+      "type": "long_text",
+      "required": true,
+      "gold_field": false
+    },
+    {
+      "field_id": "evidence_anchor_ids",
+      "label": "本候选来源锚点",
+      "type": "entity_reference",
+      "required": false,
+      "gold_field": false
+    },
+    {
+      "field_id": "abstention_or_uncertainty_reason",
+      "label": "弃权或未决原因（两者不等同）",
+      "type": "long_text",
+      "required": true,
+      "visible_when": {
+        "field": "final_label",
+        "in": [
+          "ABSTAIN",
+          "UNCERTAIN"
+        ]
+      },
+      "gold_field": false
+    },
+    {
+      "field_id": "package_sha256",
+      "label": "候选包绑定",
+      "type": "short_text",
+      "required": true,
+      "internal_binding": true,
+      "gold_field": false
+    },
+    {
+      "field_id": "policy_sha256",
+      "label": "草案政策绑定",
+      "type": "short_text",
+      "required": true,
+      "internal_binding": true,
+      "gold_field": false
+    },
+    {
+      "field_id": "response_origin",
+      "label": "响应来源",
+      "type": "single_choice",
+      "required": true,
+      "allowed_values": [
+        "SOFTWARE_FIXTURE"
+      ],
+      "internal_binding": true,
+      "gold_field": false
+    },
+    {
+      "field_id": "validated_source_grounded",
+      "type": "boolean",
+      "default": false,
+      "allowed_values": [
+        false
+      ],
+      "internal_binding": true,
+      "gold_field": false
+    },
+    {
+      "field_id": "materializable",
+      "type": "boolean",
+      "default": false,
+      "allowed_values": [
+        false
+      ],
+      "internal_binding": true,
+      "gold_field": false
+    },
+    {
+      "field_id": "machine_reuse_authorized",
+      "type": "boolean",
+      "default": false,
+      "allowed_values": [
+        false
+      ],
+      "internal_binding": true,
+      "gold_field": false
+    },
+    {
+      "field_id": "scientific_authorization",
+      "type": "boolean",
+      "default": false,
+      "allowed_values": [
+        false
+      ],
+      "internal_binding": true,
+      "gold_field": false
+    },
+    {
+      "field_id": "human_gold",
+      "type": "boolean",
+      "default": false,
+      "allowed_values": [
+        false
+      ],
+      "internal_binding": true,
+      "gold_field": false
+    },
+    {
+      "field_id": "notes",
+      "label": "补充说明",
+      "type": "long_text",
+      "required": false,
+      "gold_field": false
+    }
+  ],
+  "skip_options": [],
+  "instructions_version": "candidate_linkage_review_policy_draft_v1:0.1.0-draft",
+  "instructions_hash": "b7348f75b754adb009a39b23fab5ab3ce2579c3b7acc5170192d141fe61de436",
+  "instructions": "DRAFT_NOT_APPROVED. SOFTWARE_FIXTURE staging only. ACCEPT means bounded support for this relation; REJECT means unsupported or incorrectly bound; ABSTAIN declines judgment; UNCERTAIN means an engaged but unresolved assessment. No conversion between ABSTAIN and UNCERTAIN. Preserve source, candidate, parent and derived scope. S0011 does not automatically resolve comparators. A decision grants no grounding, materialization, machine reuse, scientific authorization or Gold.",
+  "frozen": false
+}

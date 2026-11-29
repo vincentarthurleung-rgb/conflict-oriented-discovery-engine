@@ -1,0 +1,232 @@
+"""Unified control plane with existing case_factory, acquisition and scientific adapters."""
+from pathlib import Path
+import json, shutil
+from .storage import RunStore, atomic, digest, file_hash, lock
+from .budget import load_budget, PlannerClient
+from code_engine.orchestration.pilot_budget import BudgetStop
+
+AUTHORITY = {"scope": "DEVELOPMENT_RESEARCH_RUN", "assessment_kind": "DEVELOPMENT_ASSESSMENT",
+             "scientific_authorization": False, "human_gold": False, "trusted_grounding": False}
+
+def dependencies():
+    import importlib.metadata
+    result = {}
+    for n in ("SQLAlchemy", "alembic", "Flask", "pydantic"):
+        try: result[n] = importlib.metadata.version(n)
+        except importlib.metadata.PackageNotFoundError: result[n] = None
+    return result
+
+def get_transport(recording, *, offline, authorized=False):
+    if recording:
+        if not offline: raise ValueError("recording_requires_offline")
+        from .transports import RecordedTransport
+        return RecordedTransport(recording)
+    if offline: return None
+    from code_engine.orchestration.pilot_backend import PilotProviderTransport
+    return PilotProviderTransport(execute_authorized=authorized)
+
+class ResearchRunner:
+    def __init__(self, root, case_id):
+        self.store = RunStore(root, case_id)
+
+    def request(self, path):
+        self.store.resolve(path.name)
+        return json.loads((path / "request.json").read_text())
+
+    def plan(self, path, *, client=None):
+        if RunStore.checkpoint(path, "planning"): return json.loads((path / "plan_result.json").read_text())
+        from code_engine.case_factory import generate_case_package
+        req = self.request(path)
+        # case_factory owns the scientific plan and all of its existing gates.
+        try:
+            result = generate_case_package(case_id=req["case_id"], query=req["query"],
+                repository_root=Path(__file__).resolve().parents[3], output_root=path / "plan",
+                api=client is not None, network=False, llm_client=client)
+            atomic(path / "plan_result.json", result)
+            output = path / "plan" / req["case_id"]
+            atomic(path / "plan_bindings.json", {p.name: file_hash(p) for p in output.iterdir() if p.is_file()})
+            ok = result.get("full_run_recommended") is True
+            RunStore.event(path, "planning", "COMPLETED" if ok else "BLOCKED",
+                reason=result["status"], inputs={"query_sha256": digest(req["query"])},
+                outputs=[path / "plan_result.json", path / "plan_bindings.json", *[p for p in output.iterdir() if p.is_file()]])
+            return result
+        except Exception as e:
+            RunStore.event(path, "planning", "BLOCKED", reason=type(e).__name__ + ":" + str(e))
+            return {"status": "BLOCKED", "error": str(e), "full_run_recommended": False}
+
+    def readiness(self, path):
+        req = self.request(path); c = req["controls"]
+        blockers = []
+        if any(v is None for v in dependencies().values()): blockers.append("RUNTIME_DEPENDENCY_MISSING")
+        if not c.get("execution_config"): blockers.append("AUTHORIZATION_REQUIRED")
+        if not c.get("api") or c.get("no_api"): blockers.append("MODEL_EXECUTION_DISABLED")
+        if not c.get("network") or c.get("no_network"): blockers.append("NETWORK_DISABLED")
+        if c.get("offline"): blockers.append("OFFLINE_ONLY")
+        if c.get("execution_config"):
+            try:
+                import tempfile
+                with tempfile.TemporaryDirectory(prefix="code_research_readiness_") as td:
+                    load_budget(c["execution_config"], Path(td) / "budget.sqlite", case_id=req["case_id"],
+                        cli_cap=c["model_budget_usd"], offline=c["offline"])
+            except Exception as error:
+                blockers.append("EXECUTION_CONFIG_INVALID:" + type(error).__name__ + ":" + str(error))
+        # No socket probe and no credential values, just process configuration.
+        import os
+        if not os.environ.get("DEEPSEEK_API_KEY"): blockers.append("DEEPSEEK_CREDENTIAL_MISSING")
+        if not RunStore.checkpoint(path, "planning"): blockers.append("FROZEN_PLAN_NOT_READY")
+        for rel in ("runs/20261012_code_pilot_bound_builder_v4_request_freeze_offline/builder_request_manifest.json",
+                    "runs/20261012_code_pilot_bound_quality_v2_request_freeze_offline/quality_request_manifest.json"):
+            if not (Path(__file__).resolve().parents[3] / rel).is_file(): blockers.append("FROZEN_MODEL_CONTRACT_MISSING")
+        try:
+            from code_engine.acquisition.prospective_transport import client_identity
+            client_identity()
+        except Exception:
+            blockers.append("FROZEN_ACQUISITION_TRANSPORT_RUNTIME_MISMATCH")
+        # Informational: these are scientific barriers, not permission to bypass.
+        return {"status": "READY_FOR_AUTHORIZED_ATTEMPT" if not blockers else "BLOCKED",
+                "blockers": blockers, "dependencies": dependencies(), "network_probes": 0, "model_sends": 0,
+                "formal_L3_L4": "BLOCKED_PENDING_SCIENTIFIC_QUALIFICATION",
+                "production_activation": False}
+
+    def execute(self, path, *, planning_only=False):
+        req = self.request(path); controls = req["controls"]
+        with lock(self.store.case / ".execution.lock", blocking=False):
+            if (path / "sealed.json").exists(): return self.report(path)
+            if (path / "cancel.request.json").exists():
+                RunStore.event(path, "control", "CANCELLED", reason="safe_boundary_stop")
+                return self.seal(path)
+            recording = controls.get("offline_recording")
+            if controls.get("dry_run"):
+                self.plan(path)
+                RunStore.event(path, "execution", "NOT_EXECUTED", reason="dry_run_no_research")
+                return self.seal(path)
+            if controls.get("no_api") or controls.get("no_network") or (controls.get("offline") and not recording):
+                self.plan(path)
+                RunStore.event(path, "execution", "BLOCKED", reason="external_execution_disabled_no_recording")
+                return self.seal(path)
+            if not controls.get("offline") and (not controls.get("api") or not controls.get("network")):
+                RunStore.event(path, "authorization", "AUTHORIZATION_REQUIRED", reason="explicit_api_and_network_flags_required")
+                return self.seal(path)
+            try:
+                budget = load_budget(controls.get("execution_config"),
+                    self.store.case / ("costs-offline.sqlite" if controls["offline"] else "costs.sqlite"),
+                    case_id=req["case_id"], cli_cap=controls["model_budget_usd"], offline=controls["offline"])
+            except (BudgetStop, OSError, ValueError, KeyError) as error:
+                RunStore.event(path, "authorization", "AUTHORIZATION_REQUIRED", reason=str(error))
+                return self.seal(path)
+            try:
+                from code_engine.acquisition.prospective_transport import client_identity
+                client_identity()
+            except Exception as error:
+                RunStore.event(path, "runtime", "BLOCKED", reason="FROZEN_ACQUISITION_TRANSPORT_RUNTIME_MISMATCH:" + str(error))
+                return self.seal(path, budget=budget)
+            cont = lambda: not (path / "cancel.request.json").exists()
+            try:
+                transport = get_transport(recording, offline=controls["offline"], authorized=True)
+                result = self.plan(path, client=PlannerClient(budget, transport, self.store.case / "planner_requests", cont))
+                # A swallowed planner error/unknown send cannot turn into acquisition.
+                snapshot = budget.snapshot(req["case_id"])
+                if snapshot["unknown_nusd"] or snapshot["blocked_reason"]: raise BudgetStop("UNKNOWN_SPEND_REQUIRES_RECONCILIATION")
+                if planning_only or not result.get("full_run_recommended"):
+                    return self.seal(path, budget=budget)
+                if not cont():
+                    RunStore.event(path, "control", "CANCELLED", reason="cancelled_after_planning")
+                    return self.seal(path, budget=budget)
+                from code_engine.search.search_plan_replay import load_frozen_search_plan
+                package_root = path / "plan" / req["case_id"]
+                plan, _ = load_frozen_search_plan(package_root / "search_plan.frozen.json", fail_if_drift=True)
+                queries = [q.model_dump(mode="json") for q in plan.pubmed_queries if q.allowed_for_l1_acquisition and q.passed_query_guard]
+                if not queries: raise ValueError("no_eligible_frozen_search_queries")
+                semantic = json.loads((package_root / "semantic_intake.json").read_text())
+                semantic_intent = semantic.get("research_intent", {})
+                frozen = {"retrieval_terms": {"primary": semantic_intent.get("primary_entities", []),
+                    "secondary": semantic_intent.get("outcome_entities", []) + semantic_intent.get("context_terms", [])},
+                    "case_id": req["case_id"], "question": req["query"],
+                    "scope": {"review_scope": "DEVELOPMENT_RESEARCH_RUN"}, "paper_count_limit": None,
+                    "queries": queries, "inclusion_criteria": ["Frozen direction-neutral query candidate; source-bound applicability remains required"],
+                    "exclusion_criteria": ["Existing correction, OA/license, source identity and body integrity gates"]}
+                atomic(path / "acquisition_plan.json", frozen)
+                from .adapters import make_catalog, execute_modern, frozen_scientific_inputs
+                frozen_inputs = frozen_scientific_inputs(path, req)
+                RunStore.event(path, "scientific_intake_binding", "COMPLETED",
+                    reason="Verified frozen semantic schema conversion; no new model request or scientific admission",
+                    inputs={"source_semantic_sha256": file_hash(package_root / "semantic_intake.json")},
+                    outputs=[path / "scientific_intake.json", path / "scientific_intake_binding.json"])
+                catalog, registry, ledger = make_catalog(self.store.case, path, req, frozen, controls,
+                    offline=controls["offline"], metadata_client=transport if controls["offline"] else None,
+                    source_transport=transport if controls["offline"] else None)
+                RunStore.event(path, "modern_pipeline", "RUNNING", inputs={"plan_sha256": digest(frozen)})
+                package = execute_modern(path, req, budget, catalog, registry, transport, frozen_inputs=frozen_inputs)
+                atomic(path / "scientific_package.json", package)
+                for stage in package["run_manifest"]["stages"]:
+                    RunStore.event(path, stage["stage"],
+                        {"executed": "COMPLETED", "failed": "FAILED", "blocked": "BLOCKED", "skipped": "NOT_EXECUTED"}[stage["status"]],
+                        reason=stage["reason"], inputs={"scientific_stage_sha256": stage["stage_sha256"]})
+                for stage in ("eligible_L3", "eligible_L4"):
+                    RunStore.event(path, stage, "BLOCKED", reason="NO_FORMAL_SCIENTIFIC_ADMISSION; provisional outputs retained")
+                RunStore.event(path, "execution", "CANCELLED" if not cont() else "PARTIAL_WITH_BLOCKERS",
+                               reason=package["terminal_state"] + ":" + package["reason"], outputs=[path / "scientific_package.json"])
+                return self.seal(path, budget=budget, downloads=ledger.snapshot())
+            except Exception as error:
+                import traceback
+                atomic(path / "failure.json", {"error": str(error), "traceback": traceback.format_exc()})
+                RunStore.event(path, "execution", "CANCELLED" if not cont() else "BLOCKED", reason=type(error).__name__ + ":" + str(error))
+                return self.seal(path, budget=budget)
+
+    def report(self, path):
+        if (path / "report.json").is_file():
+            if (path / "sealed.json").is_file():
+                seal = json.loads((path / "sealed.json").read_text())
+                if file_hash(path / "report.json") != seal["report_sha256"] or file_hash(path / "state.json") != seal["state_sha256"]:
+                    raise ValueError("sealed_report_or_state_hash_drift")
+            return json.loads((path / "report.json").read_text())
+        return self.build_report(path)
+
+    def build_report(self, path, budget=None, downloads=None):
+        req = self.request(path); state = json.loads((path / "state.json").read_text())
+        artifacts = []
+        for p in sorted(path.rglob("*")):
+            if p.is_file() and p.suffix in (".json", ".jsonl", ".txt", ".md") and p.name not in ("report.json", "report.md", "sealed.json"):
+                artifacts.append({"path": str(p.relative_to(path)), "sha256": file_hash(p),
+                                  "utf8": p.read_bytes().decode("utf-8")})
+        from .reporting import evidence_inventory
+        inventory = evidence_inventory(artifacts)
+        return {**AUTHORITY, "schema_version": "development_research_report_v1",
+                "case_id": req["case_id"], "run_id": req["run_id"], "question": req["query"],
+                "status": state["status"], "stages": state["stages"], "controls": req["controls"],
+                "execution_mode": "OFFLINE_TRANSPORT_REPLAY" if req["controls"].get("offline_recording") else
+                                  "OFFLINE_NOT_EXECUTED" if req["controls"]["offline"] else "GUARDED_LIVE_ATTEMPT",
+                "downloads": downloads, "costs": budget.snapshot(req["case_id"]) if budget else None,
+                "evidence_inventory": inventory, "artifacts": artifacts, "conclusion": "No formal scientific conclusion is authorized. Inspect evidence and recorded blockers.",
+                "readiness": self.readiness(path), "atlas_activation": False}
+
+    def seal(self, path, budget=None, downloads=None):
+        report = self.build_report(path, budget, downloads)
+        atomic(path / "report.json", report)
+        (path / "report.md").write_text("# C.O.D.E. Development Research Run\n\n" + req_text(report), encoding="utf-8")
+        atomic(path / "sealed.json", {"report_sha256": file_hash(path / "report.json"),
+                                    "state_sha256": file_hash(path / "state.json"),
+                                    "scientific_authorization": False})
+        return report
+
+    def resume(self, old):
+        req = self.request(old)
+        # Keep the original sealed run immutable; continuation is a new version.
+        new = self.store.create(req["query"], req["controls"])
+        if RunStore.checkpoint(old, "planning"):
+            shutil.copytree(old / "plan", new / "plan")
+            for n in ("plan_result.json", "plan_bindings.json"):
+                shutil.copyfile(old / n, new / n)
+            RunStore.event(new, "planning", "COMPLETED", reason="verified_parent_checkpoint",
+                inputs={"parent_run": old.name}, outputs=[new / "plan_result.json", new / "plan_bindings.json",
+                *[p for p in (new / "plan" / req["case_id"]).iterdir() if p.is_file()]])
+        atomic(new / "continuation.json", {"parent_run": old.name})
+        return new, self.execute(new)
+
+def req_text(report):
+    from .reporting import render_evidence
+    return ("- Case: " + report["case_id"] + "\n- Run: " + report["run_id"] +
+            "\n- Status: " + report["status"] + "\n- Scope: DEVELOPMENT_RESEARCH_RUN\n\n" +
+            report["question"] + "\n\n" + report["conclusion"] + "\n\n" +
+            "\n".join("- " + k + ": " + v["status"] + " — " + v["reason"] for k, v in report["stages"].items()) + "\n" +
+            render_evidence(report["evidence_inventory"]))

@@ -1,0 +1,95 @@
+Client date: 2026-11-17 (Asia/Shanghai)
+
+COMMAND
+.venv-research313/bin/python -B -m pytest -q --tb=short -p no:cacheprovider tests/test_unified_research_cli.py tests/test_case_to_atlas_orchestration.py tests/test_builder_quality_bridge.py tests/test_builder_quality_bridge_v2.py tests/test_pilot_unlimited_integration.py tests/test_atlas_candidate_review_staging.py tests/test_cli_run_resume.py tests/test_pilot_linkage_integration.py tests/test_llm_research_intake.py tests/test_semantic_intake_fallback.py tests/test_semantic_intake_llm_first.py tests/test_semantic_intake_models.py tests/test_workflow_semantic_intake_integration.py tests/test_case_factory_semantic_robustness.py
+
+STDOUT
+........................................................................ [ 44%]
+........................................................................ [ 88%]
+..................                                                       [100%]
+162 passed in 112.40s (0:01:52)
+
+STDERR
+
+EXIT_CODE 0
+
+VERIFICATION
+{
+  "selected_tests_exit": 0,
+  "selected_tests_result": "162 passed in 112.40s (0:01:52)",
+  "help": [
+    {
+      "module": "case_factory",
+      "exit": 0,
+      "error": null
+    },
+    {
+      "module": "run",
+      "exit": 0,
+      "error": null
+    },
+    {
+      "module": "run_case_to_atlas",
+      "exit": 0,
+      "error": null
+    },
+    {
+      "module": "system_b_sync_system_a",
+      "exit": 0,
+      "error": null
+    },
+    {
+      "module": "system_b_serve_knowledge_explorer",
+      "exit": 0,
+      "error": null
+    },
+    {
+      "module": "research",
+      "exit": 0,
+      "error": null
+    }
+  ],
+  "configure_help_exit": 0,
+  "linkage_flag_documented": true,
+  "protected_paths": [
+    "data/code_atlas.db",
+    "data/code_atlas.db-wal",
+    "data/code_atlas.db-shm",
+    "src/code_engine/system_b/annotation_schemas/registry.py",
+    "src/code_engine/construction/builder_quality_bridge_v2.py",
+    "src/code_engine/construction/source_quote_localization.py",
+    "src/code_engine/system_b/persistence/services/gold_service.py",
+    "src/code_engine/system_b/persistence/services/adjudication_service.py"
+  ],
+  "protected_changed": [],
+  "scope": "Selected file hashes only; not a whole-repository integrity audit",
+  "real_research_executed": false
+}
+
+CONFIGURE HELP
+usage: research.py configure [-h] --case-id CASE_ID --output OUTPUT
+                             --pricing-proof PRICING_PROOF
+                             [--model {deepseek-flash}]
+                             --model-budget-usd MODEL_BUDGET_USD
+                             --max-request-usd MAX_REQUEST_USD
+                             --max-dispatches MAX_DISPATCHES
+                             [--max-input-tokens MAX_INPUT_TOKENS]
+                             [--max-output-tokens MAX_OUTPUT_TOKENS]
+                             [--max-attempts {1,2}] [--enable-source-linkage]
+
+options:
+  -h, --help            show this help message and exit
+  --case-id CASE_ID
+  --output OUTPUT
+  --pricing-proof PRICING_PROOF
+  --model {deepseek-flash}
+  --model-budget-usd MODEL_BUDGET_USD
+  --max-request-usd MAX_REQUEST_USD
+  --max-dispatches MAX_DISPATCHES
+  --max-input-tokens MAX_INPUT_TOKENS
+  --max-output-tokens MAX_OUTPUT_TOKENS
+  --max-attempts {1,2}
+  --enable-source-linkage
+                        Include separately budgeted existing source-grounded
+                        linkage proposals; requires eligible V3 lineage,
+                        grants no formal admission

@@ -54,6 +54,13 @@ def parse_research_intake(
     # workflow callers always pass an explicit execution decision.
     active_execute = bool(use_api and llm_client is not None) if execute is None else execute
     semantic = run_semantic_intake(raw_query, default_domain_profiles(), api=use_api, execute=active_execute, model_name=model_name, llm_client=llm_client)
+    return research_intake_from_semantic(semantic)
+
+
+def research_intake_from_semantic(semantic) -> ResearchIntakeResult:
+    """Reuse a validated frozen semantic result without parsing or model IO."""
+    from code_engine.encoder.models import SemanticIntakeResult
+    semantic = SemanticIntakeResult.model_validate(semantic)
     intent = research_intent_from_semantic(semantic.research_intent)
     return ResearchIntakeResult(
         research_intent=intent, seed_triples=semantic.seed_triples,

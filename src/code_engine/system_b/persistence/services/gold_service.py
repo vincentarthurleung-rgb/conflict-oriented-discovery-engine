@@ -6,7 +6,7 @@ import json
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from code_engine.system_b.persistence.models import Adjudication, Annotation, Assignment, EvaluationProject, EvaluationProtocol, GoldRecord, utcnow
+from code_engine.system_b.persistence.models import Adjudication, Annotation, Assignment, EvaluationProject, EvaluationProtocol, GoldRecord, ReviewItem, utcnow
 from code_engine.system_b.persistence.services.agreement_service import compare_annotations, project_disagreements
 from code_engine.system_b.persistence.services.audit_service import write_audit_event
 
@@ -27,6 +27,10 @@ def gold_readiness(session: Session, *, project_id: str) -> dict:
     for row in statuses:
         counts[row["status"]] = counts.get(row["status"], 0) + 1
     blocked = []
+    candidate_items = session.scalar(select(func.count()).select_from(Assignment).join(ReviewItem, Assignment.review_item_id == ReviewItem.review_item_id).where(
+        Assignment.project_id == project_id, ReviewItem.item_type == "source_grounding_linkage_candidate"))
+    if candidate_items:
+        blocked.append("candidate_linkage_review_is_not_gold_eligible")
     if project.namespace not in {"production", "pilot"}:
         blocked.append("namespace_not_gold_eligible")
     if not protocol:

@@ -18,6 +18,7 @@ def money_nusd(value,*,cap=False)->int:
     return int((d*10**9).to_integral_value(rounding=ROUND_FLOOR if cap else ROUND_CEILING))
 
 class ModelBudget:
+    authorization_scope = "pilot_model_spend"
     def __init__(self,path:Path,config:dict,*,offline:bool):
         config=copy.deepcopy(config)
         self.path=Path(path);self.path.parent.mkdir(parents=True,exist_ok=True);self.config=config;self.offline=offline
@@ -28,7 +29,7 @@ class ModelBudget:
                 auth=Path(config['authorization_path']);raw=auth.read_bytes()
                 if hashlib.sha256(raw).hexdigest()!=config['authorization_sha256']:raise BudgetStop('authorization_hash_mismatch')
                 a=json.loads(raw)
-                if a.get('scope')!='pilot_model_spend' or a.get('approved_budget_config_sha256')!=self.pricing_fingerprint(config):raise BudgetStop('owner_authorization_not_bound')
+                if a.get('scope')!=self.authorization_scope or a.get('approved_budget_config_sha256')!=self.pricing_fingerprint(config):raise BudgetStop('owner_authorization_not_bound')
             elif config['kind']!='offline_billing_fixture':raise BudgetStop('offline_mode_requires_fixture_config')
             self.total_cap=money_nusd(config['total_cap_usd'],cap=True);self.case_cap=money_nusd(config['case_cap_usd'],cap=True)
             self.models=config['models']

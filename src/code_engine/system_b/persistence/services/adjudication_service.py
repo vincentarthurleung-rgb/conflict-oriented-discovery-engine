@@ -6,7 +6,7 @@ import json
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from code_engine.system_b.persistence.models import Adjudication, AdjudicationSource, Annotation, Assignment, GoldRecord, EvaluationProtocol, ReviewItem, User, utcnow
+from code_engine.system_b.persistence.models import Adjudication, AdjudicationSource, Annotation, Assignment, GoldRecord, EvaluationProtocol, ReviewItem, User, UserOnboardingAcknowledgement, EvaluationProject, utcnow
 from code_engine.system_b.persistence.services.agreement_service import compare_annotations, project_disagreements
 from code_engine.system_b.persistence.services.audit_service import write_audit_event
 from code_engine.system_b.persistence.services.review_service import StaleAnnotationRevision, canonical_json, review_item_to_dict
@@ -102,11 +102,39 @@ def submit_adjudication(
     comparison = compare_annotations(session, project_id=project_id, review_item_id=review_item_id)
     if comparison.get("status") != "needs_adjudication":
         raise ValueError(comparison.get("status") or "not_ready_for_adjudication")
+    item = session.get(ReviewItem, review_item_id)
+    candidate_review = bool(item and item.item_type == "source_grounding_linkage_candidate")
+    if candidate_review:
+        from .candidate_review_staging import bind_and_validate_fields
+        project = session.get(EvaluationProject, project_id)
+        assignment = session.execute(select(Assignment).where(Assignment.project_id == project_id,
+            Assignment.review_item_id == review_item_id, Assignment.reviewer_user_id == user.user_id,
+            Assignment.assignment_role == "adjudicator")).scalar_one_or_none()
+        if not project or project.status != "active" or not assignment or assignment.status not in {"assigned", "in_progress", "revisit"}:
+            raise PermissionError("candidate_adjudication_project_or_assignment_closed")
+        # Same native candidate schema and binding; no new adjudication service.
+        fields = dict(payload.get("structured_gold") or {})
+        if fields.get("final_label", payload.get("final_label")) != payload.get("final_label"):
+            raise ValueError("candidate_review_conflicting_decisions")
+        fields["final_label"] = payload.get("final_label")
+        fields = bind_and_validate_fields(session, item, fields, payload, user=user, submitted=True)
+        from code_engine.system_b.annotation_schemas import get_schema
+        from .candidate_review_staging import SCHEMA_ID
+        schema = get_schema(SCHEMA_ID)
+        ack = session.execute(select(UserOnboardingAcknowledgement).where(
+            UserOnboardingAcknowledgement.user_id == user.user_id, UserOnboardingAcknowledgement.project_id == project_id,
+            UserOnboardingAcknowledgement.schema_id == schema.schema_id, UserOnboardingAcknowledgement.instructions_hash == schema.instructions_hash)).scalar_one_or_none()
+        if not ack:
+            raise PermissionError("onboarding_acknowledgement_required")
     current = session.execute(select(Adjudication).where(Adjudication.project_id == project_id, Adjudication.review_item_id == review_item_id)).scalar_one_or_none()
     expected = payload.get("expected_revision")
+    if candidate_review and (type(expected) is not int or expected != (current.revision if current else 0)):
+        raise StaleAnnotationRevision("candidate_adjudication_expected_revision_required_or_stale")
     if current and expected not in (None, "") and int(expected) != current.revision:
         raise StaleAnnotationRevision("stale_adjudication_revision")
     structured = payload.get("structured_gold") if isinstance(payload.get("structured_gold"), dict) else {}
+    if candidate_review:
+        structured = fields
     source_annotation = session.get(Annotation, comparison.get("annotation_a_id") or "") if comparison.get("annotation_a_id") else None
     now = utcnow()
     if current:
@@ -126,9 +154,14 @@ def submit_adjudication(
     adjudication.schema_version = str(payload.get("schema_version") or "atlas_gold_v1")
     adjudication.schema_id = str(payload.get("schema_id") or (source_annotation.schema_id if source_annotation else "claim_review_v1"))
     adjudication.schema_hash = str(payload.get("schema_hash") or (source_annotation.schema_hash if source_annotation else ""))
+    if candidate_review:
+        from code_engine.system_b.annotation_schemas import get_schema
+        from .candidate_review_staging import SCHEMA_ID
+        schema = get_schema(SCHEMA_ID)
+        adjudication.schema_id, adjudication.schema_version, adjudication.schema_hash = schema.schema_id, schema.version, schema.sha256
     adjudication.submitted_at = now
     protocol = session.execute(select(EvaluationProtocol).where(EvaluationProtocol.project_id == project_id, EvaluationProtocol.frozen == True).order_by(EvaluationProtocol.version.desc())).scalar_one_or_none()  # noqa: E712
-    if protocol:
+    if protocol and not candidate_review:
         candidate_revision = (session.execute(select(func.max(GoldRecord.candidate_revision)).where(GoldRecord.project_id == project_id, GoldRecord.review_item_id == review_item_id)).scalar() or 0) + 1
         session.add(GoldRecord(
             project_id=project_id,
@@ -145,5 +178,6 @@ def submit_adjudication(
             gold_dataset_version=None,
             gold_version=candidate_revision,
         ))
-    write_audit_event(session, action="adjudication_submitted", object_type="adjudication", object_id=adjudication.adjudication_id, actor=identity, project_id=project_id, review_item_id=review_item_id, metadata={"revision": adjudication.revision}, **(request_context or {}))
+    write_audit_event(session, action="adjudication_submitted", object_type="adjudication", object_id=adjudication.adjudication_id, actor=identity, project_id=project_id, review_item_id=review_item_id, metadata={"revision": adjudication.revision,
+        **({"response_origin": "SOFTWARE_FIXTURE", "scientific_authorization": False} if candidate_review else {})}, **(request_context or {}))
     return {"adjudication_id": adjudication.adjudication_id, "project_id": project_id, "review_item_id": review_item_id, "status": adjudication.status, "revision": adjudication.revision}

@@ -1,0 +1,206 @@
+"""Owner-facing, single-case development research CLI. No implicit paid authorization."""
+from __future__ import annotations
+import argparse, json, os, shutil, sys
+from pathlib import Path
+from code_engine.research.storage import RunStore, atomic, digest, file_hash, lock
+from code_engine.research.runner import ResearchRunner
+
+CASE01 = "CASE01_QUERCETIN_HEPG2_VIABILITY"
+QUERY01 = "研究槲皮素对 HepG2 细胞活力的影响。自主检索相关论文，提取实验条件、处理剂量、时间、测量方法、对照及结果，比较跨论文科学证据，分析潜在条件差异，生成带有来源约束的研究报告，交付 System B 供我审核。"
+
+def build_parser():
+    p = argparse.ArgumentParser(description="Single-case Research Run; development scope, no automatic paid authorization or scientific admission.")
+    sub = p.add_subparsers(dest="command", required=True)
+    for name in ("plan", "run"):
+        s = sub.add_parser(name, help="Create a versioned run and " + ("freeze a plan" if name == "plan" else "execute guarded existing stages"))
+        s.add_argument("--query", required=True); s.add_argument("--case-id", required=True)
+        s.add_argument("--root", type=Path, default=Path("research_runs"))
+        s.add_argument("--max-downloads", type=int, default=499, help="Case-wide cumulative deduplicated success cap, 1..499")
+        s.add_argument("--max-deep-papers", type=int, default=20, help="Independent per-run model paper capacity")
+        s.add_argument("--max-pairs", type=int, default=100)
+        s.add_argument("--model-budget-usd", default="0", help="Requested cap, NOT permission to spend")
+        s.add_argument("--execution-config", type=Path, help="Case-bound model/pricing/authorization configuration")
+        s.add_argument("--offline", action="store_true"); s.add_argument("--dry-run", action="store_true")
+        s.add_argument("--api", action="store_true"); s.add_argument("--network", action="store_true")
+        s.add_argument("--no-api", action="store_true"); s.add_argument("--no-network", action="store_true")
+        s.add_argument("--offline-recording", type=Path, help="Replay external HTTP/model bytes only; requires --offline")
+    for name in ("status", "logs", "resume", "cancel", "report", "review", "readiness"):
+        s = sub.add_parser(name)
+        s.add_argument("--root", type=Path, default=Path("research_runs")); s.add_argument("--case-id", required=True)
+        s.add_argument("--run-id", help="Defaults to most recent run")
+        if name == "logs": s.add_argument("--tail", type=int, default=50)
+        if name == "report": s.add_argument("--output", type=Path)
+        if name == "review":
+            s.add_argument("--deliver", action="store_true", help="Import/assign only into an explicitly marked isolated Atlas DB; no activation")
+            s.add_argument("--database-url"); s.add_argument("--owner-username")
+            s.add_argument("--base-url", default="http://127.0.0.1:8765")
+    s = sub.add_parser("init-review", help="Create a NEW isolated Atlas database, migrate only that DB, create Owner")
+    s.add_argument("--database-path", type=Path, required=True); s.add_argument("--owner-username", required=True)
+    s.add_argument("--display-name", default="Research Owner"); s.add_argument("--password-env")
+    s = sub.add_parser("configure", help="Prepare a case-bound execution config from an explicit pricing proof; grants no spend permission")
+    s.add_argument("--case-id", required=True); s.add_argument("--output", type=Path, required=True)
+    s.add_argument("--pricing-proof", type=Path, required=True)
+    s.add_argument("--model", choices=("deepseek-flash",), default="deepseek-flash")
+    s.add_argument("--model-budget-usd", required=True); s.add_argument("--max-request-usd", required=True)
+    s.add_argument("--max-dispatches", type=int, required=True)
+    s.add_argument("--max-input-tokens", type=int, default=131072); s.add_argument("--max-output-tokens", type=int, default=32768)
+    s.add_argument("--max-attempts", type=int, choices=(1,2), default=1)
+    s.add_argument("--enable-source-linkage", action="store_true",
+        help="Include separately budgeted existing source-grounded linkage proposals; requires eligible V3 lineage, grants no formal admission")
+    s = sub.add_parser("authorize", help="Explicitly approve a supplied single-case model/pricing config, separately from run flags")
+    s.add_argument("--execution-config", type=Path, required=True)
+    s.add_argument("--confirm-model-spend", action="store_true", required=True)
+    return p
+
+def init_review(args):
+    from code_engine.system_b.persistence.database import create_atlas_engine, session_factory, session_scope
+    from code_engine.system_b.persistence.models import SystemSetting
+    from code_engine.system_b.persistence.services.auth_service import create_owner
+    from code_engine.system_b.persistence.services.research_review_service import SCOPE
+    from code_engine.cli.atlas_db_init import main as init
+    from code_engine.cli.atlas_user_admin import _password
+    path = args.database_path.resolve()
+    if path.exists(): raise ValueError("new_isolated_database_required")
+    if path == Path("data/code_atlas.db").resolve(): raise ValueError("production_database_forbidden")
+    secret = _password(args.password_env)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    url = "sqlite:///" + str(path)
+    previous = os.environ.get("ATLAS_DATABASE_URL")
+    try: init(["--database-url", url])
+    finally:
+        if previous is None: os.environ.pop("ATLAS_DATABASE_URL", None)
+        else: os.environ["ATLAS_DATABASE_URL"] = previous
+    engine = create_atlas_engine(url)
+    with session_scope(session_factory(engine)) as session:
+        session.add(SystemSetting(key="research_review_scope", value=SCOPE))
+        create_owner(session, username=args.owner_username, display_name=args.display_name, password=secret)
+    engine.dispose()
+    from code_engine.system_b.explorer.explorer_api import REQUIRED
+    display = path.parent / "display"
+    display.mkdir(exist_ok=True)
+    for name in REQUIRED:
+        target = display / name
+        if target.exists(): raise ValueError("new_development_display_required")
+        target.write_text("")
+    atomic(display / "development_scope.json", {"scope": SCOPE, "scientific_projection": False})
+    atomic(path.parent / "DEVELOPMENT_RESEARCH_RUN.marker.json", {"database_path": str(path), "scope": SCOPE})
+    return {"display_root": str(display), "database_url": url, "scope": SCOPE, "production_migrations": False}
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "init-review":
+            result = init_review(args)
+        elif args.command == "configure":
+            from code_engine.research.storage import ident
+            from code_engine.orchestration.pilot_budget import money_nusd
+            ident(args.case_id)
+            if args.output.exists(): raise ValueError("immutable_execution_config_already_exists")
+            proof_path = args.pricing_proof.resolve()
+            price = json.loads(proof_path.read_text())["models"][args.model]
+            for value in (args.model_budget_usd, args.max_request_usd, price["input_ceiling_usd_per_million"], price["output_ceiling_usd_per_million"]):
+                if money_nusd(value) <= 0: raise ValueError("positive_verified_financial_controls_required")
+            if min(args.max_dispatches,args.max_input_tokens,args.max_output_tokens) <= 0: raise ValueError("positive_dispatch_and_token_limits_required")
+            model = {"provider": "DeepSeek", "model": args.model,
+                "input_usd_per_million": str(price["input_ceiling_usd_per_million"]),
+                "output_usd_per_million": str(price["output_ceiling_usd_per_million"]),
+                "verification_basis": "Operator-supplied immutable pricing proof; not an independent price attestation",
+                "pricing_proof_path": str(proof_path), "pricing_proof_sha256": file_hash(proof_path),
+                "max_input_tokens": args.max_input_tokens, "max_output_tokens": args.max_output_tokens}
+            target = args.output.resolve()
+            stages = ["planner", "builder_v4", "quality_v2", "experimental_v3_core"]
+            if args.enable_source_linkage:
+                stages.append("source_grounded_linkage")
+            cfg = {"kind": "owner_authorized_model_budget", "case_id": args.case_id,
+                "total_cap_usd": args.model_budget_usd, "case_cap_usd": args.model_budget_usd,
+                "max_request_usd": args.max_request_usd, "max_dispatches": args.max_dispatches, "max_attempts": args.max_attempts,
+                "authorization_path": str(target.with_suffix(".approval.json")), "authorization_sha256": "NOT_APPROVED",
+                "models": {s: dict(model) for s in stages}}
+            atomic(target,cfg)
+            result = {"status": "AUTHORIZATION_REQUIRED", "execution_config": str(target), "case_id": args.case_id}
+        elif args.command == "authorize":
+            from code_engine.orchestration.pilot_budget import ModelBudget
+            cfg = json.loads(args.execution_config.read_text())
+            if cfg.get("kind") != "owner_authorized_model_budget" or not cfg.get("case_id"):
+                raise ValueError("single_case_live_budget_config_required")
+            target = Path(cfg["authorization_path"])
+            if target.exists(): raise ValueError("immutable_approval_already_exists")
+            approval = {"scope": "single_case_research_model_spend", "case_id": cfg["case_id"], "approved": True,
+                        "approved_budget_config_sha256": ModelBudget.pricing_fingerprint(cfg)}
+            # Hash excludes authorization refs just as ModelBudget does.
+            atomic(target, approval)
+            cfg["authorization_sha256"] = file_hash(target)
+            atomic(args.execution_config, cfg)
+            result = {"status": "APPROVAL_RECORDED", "case_id": cfg["case_id"], "approval_sha256": cfg["authorization_sha256"]}
+        else:
+            runner = ResearchRunner(args.root, args.case_id)
+            if args.command in ("plan", "run"):
+                if args.offline_recording and not args.offline: raise ValueError("offline_recording_requires_offline")
+                from code_engine.orchestration.pilot_budget import money_nusd
+                money_nusd(args.model_budget_usd, cap=True)
+                c = {k: getattr(args, k) for k in ("max_downloads", "max_deep_papers", "max_pairs", "model_budget_usd", "offline", "dry_run", "api", "network", "no_api", "no_network")}
+                c["execution_config"] = str(args.execution_config.resolve()) if args.execution_config else None
+                c["offline_recording"] = str(args.offline_recording.resolve()) if args.offline_recording else None
+                path = runner.store.create(args.query, c)
+                if args.command == "plan":
+                    if args.api or args.offline_recording:
+                        result = runner.execute(path, planning_only=True)
+                    else:
+                        runner.plan(path)
+                        result = runner.seal(path)
+                else: result = runner.execute(path)
+                result = {k: result[k] for k in ("case_id", "run_id", "status", "scope", "readiness")}
+                result["run_directory"] = str(path)
+            else:
+                path = runner.store.resolve(args.run_id)
+                if args.command == "status":
+                    result = {"case_id": args.case_id, "run_id": path.name, **json.loads((path / "state.json").read_text()),
+                              "cancel_requested": (path / "cancel.request.json").exists()}
+                    from code_engine.research.storage import local_accounting
+                    result["accounting"] = local_accounting(runner.store.case)
+                elif args.command == "logs":
+                    rows = (path / "events.jsonl").read_text().splitlines() if (path / "events.jsonl").exists() else []
+                    result = {"run_id": path.name, "events": [json.loads(x) for x in rows[-max(0, args.tail):]] if args.tail else []}
+                elif args.command == "cancel":
+                    atomic(path / "cancel.request.json", {"reason": "OWNER_REQUESTED_SAFE_STOP", "in_flight_cancellation_guaranteed": False})
+                    result = {"status": "CANCEL_REQUESTED", "run_id": path.name, "unknown_requests_will_not_be_redispatched": True}
+                elif args.command == "resume":
+                    path, report = runner.resume(path)
+                    result = {"run_id": path.name, "status": report["status"], "run_directory": str(path)}
+                elif args.command == "report":
+                    result = runner.report(path)
+                    if args.output:
+                        args.output.parent.mkdir(parents=True, exist_ok=True)
+                        with args.output.open("x") as f: f.write(json.dumps(result, ensure_ascii=False, indent=2))
+                elif args.command == "readiness":
+                    result = runner.readiness(path)
+                elif args.command == "review":
+                    delivery_path = path / "review_delivery.json"
+                    if args.deliver:
+                        if not args.database_url or not args.owner_username: raise ValueError("explicit_isolated_database_and_owner_required")
+                        from code_engine.system_b.persistence.database import create_atlas_engine, session_factory, session_scope
+                        from code_engine.system_b.persistence.services.research_review_service import deliver
+                        from urllib.parse import unquote
+                        if not args.database_url.startswith("sqlite:///"): raise ValueError("isolated_sqlite_database_required")
+                        dbpath = Path(args.database_url.removeprefix("sqlite:///")).resolve()
+                        marker = dbpath.parent / "DEVELOPMENT_RESEARCH_RUN.marker.json"
+                        if not marker.is_file() or json.loads(marker.read_text()).get("database_path") != str(dbpath):
+                            raise PermissionError("isolated_database_marker_required_before_open")
+                        engine = create_atlas_engine(args.database_url)
+                        with session_scope(session_factory(engine)) as session:
+                            result = deliver(session, runner.report(path), args.owner_username)
+                        engine.dispose()
+                        atomic(delivery_path, result)
+                    elif delivery_path.exists(): result = json.loads(delivery_path.read_text())
+                    else: result = {"status": "NOT_DELIVERED", "reason": "Use review --deliver with a marked isolated Atlas DB"}
+                    if result.get("review_path"): result["url"] = args.base_url.rstrip("/") + result["review_path"]
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.command in ("run", "resume"):
+            return 3 if result.get("status") == "PARTIAL_WITH_BLOCKERS" else 2 if result.get("status") in ("BLOCKED", "AUTHORIZATION_REQUIRED", "CANCELLED") else 0
+        return 0
+    except (OSError, ValueError, KeyError, RuntimeError) as error:
+        print(json.dumps({"status": "BLOCKED", "error": type(error).__name__ + ":" + str(error)}, ensure_ascii=False))
+        return 2
+
+if __name__ == "__main__":
+    raise SystemExit(main())

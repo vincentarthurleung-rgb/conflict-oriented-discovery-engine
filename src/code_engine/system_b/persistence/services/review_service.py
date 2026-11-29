@@ -78,6 +78,12 @@ def import_review_items(session: Session, review_root: str | Path, *, namespace:
     unchanged = 0
     warnings = []
     for row in rows:
+        if row.get("item_type") == "source_grounding_linkage_candidate":
+            from .candidate_review_staging import require_staging, validate_package
+            require_staging(session, namespace=namespace)
+            package = validate_package(row["candidate_review"])
+            if row.get("review_item_id") != "candidate_review:" + package["package_sha256"]:
+                raise ValueError("candidate_review_queue_identity_mismatch")
         if row.get("item_type") in {"ai_provisional_experimental_package", "ai_provisional_case_attempt", "ai_provisional_case_review", "ai_provisional_pair_review"}:
             from code_engine.orchestration.pilot_delivery import validate_case_package as validate_review_package
             if namespace == "production":
@@ -95,6 +101,8 @@ def import_review_items(session: Session, review_root: str | Path, *, namespace:
         existing = session.get(ReviewItem, item_id)
         if existing:
             if existing.source_hash != source_hash:
+                if row.get("item_type") == "source_grounding_linkage_candidate":
+                    raise ValueError("candidate_review_existing_identity_changed")
                 warnings.append({"review_item_id": item_id, "warning": "source_hash_changed", "old_hash": existing.source_hash, "new_hash": source_hash})
             unchanged += 1
             continue
@@ -110,6 +118,11 @@ def import_review_items(session: Session, review_root: str | Path, *, namespace:
             import_run_id=run_id,
             namespace=namespace,
         ))
+        if row.get("item_type") == "source_grounding_linkage_candidate":
+            write_audit_event(session, action="candidate_review_fixture_imported", object_type="review_item", object_id=item_id,
+                metadata={"response_origin": "SOFTWARE_FIXTURE", "package_sha256": row["candidate_review"]["package_sha256"],
+                          "candidate_identity": row["candidate_review"]["preview_item"]["candidate"]["candidate_identity"],
+                          "scientific_authorization": False})
         inserted += 1
     session.flush()
     return {"review_items_seen": len(rows), "review_items_inserted": inserted, "review_items_unchanged": unchanged, "import_run_id": run_id, "warnings": warnings}
@@ -170,6 +183,15 @@ def review_item_schema_payload(item: ReviewItem) -> dict:
             "instructions_version": schema.instructions_version,
             "instructions_hash": schema.instructions_hash,
         })
+    if item.item_type == "source_grounding_linkage_candidate":
+        package = json.loads(item.payload_json)["candidate_review"]
+        from copy import deepcopy
+        payload["form_definition"] = deepcopy(payload["form_definition"])
+        for field in payload["form_definition"]["fields"]:
+            if field["field_id"] == "evidence_anchor_ids":
+                field["allowed_values"] = [e["anchor"]["anchor_id"] for e in package["preview_item"]["evidence"].values()]
+        payload["form_definition"]["policy_status"] = "DRAFT_NOT_APPROVED"
+        payload["form_definition"]["execution_mode"] = "SOFTWARE_FIXTURE_STAGING_ONLY"
     return payload
 
 
@@ -225,6 +247,14 @@ def save_annotation(
         else:
             raise PermissionError("authenticated user is not present in Atlas database")
 
+    if item.item_type == "development_research_run":
+        raise PermissionError("use_isolated_owner_development_assessment_endpoint")
+
+    candidate_review = item.item_type == "source_grounding_linkage_candidate"
+    if candidate_review:
+        from .candidate_review_staging import validate_item
+        validate_item(session, item, user=user)
+
     project = None
     assignment_id = payload.get("assignment_id") or None
     assignment = None
@@ -256,6 +286,8 @@ def save_annotation(
             raise PermissionError("review_authorization_failed")
         namespace = project.namespace
     else:
+        if candidate_review:
+            raise PermissionError("candidate_review_assignment_required")
         project = ensure_project(session, namespace=namespace, name=project_name)
     client_submission_id = payload.get("client_submission_id") or None
     if client_submission_id:
@@ -274,12 +306,16 @@ def save_annotation(
         Annotation.namespace == namespace,
     )).scalar_one_or_none()
     expected_revision = payload.get("expected_revision")
+    if candidate_review and (type(expected_revision) is not int or expected_revision != (current.revision if current else 0)):
+        raise StaleAnnotationRevision("candidate_review_expected_revision_required_or_stale")
     if current and expected_revision not in (None, "") and int(expected_revision) != current.revision:
         raise StaleAnnotationRevision("stale_annotation_revision")
 
     disposition = str(payload.get("review_disposition") or "submitted").lower()
     if disposition not in {"submitted", "skipped", "revisit", "draft"}:
         raise ValueError("review_disposition must be submitted, skipped, revisit, or draft")
+    if candidate_review and disposition not in {"submitted", "draft"}:
+        raise ValueError("candidate_review_use_explicit_ABSTAIN_not_skip_or_revisit")
     schema = schema_for_item_type(item.item_type)
     if assignment and project and project.namespace == "pilot" and schema and disposition == "submitted":
         ack = session.execute(select(UserOnboardingAcknowledgement).where(
@@ -313,6 +349,11 @@ def save_annotation(
             raw_fields = {**raw_fields, "package_sha256": package["package_sha256"]}
         if "final_label" in schema_field_ids and "final_label" not in raw_fields and payload.get("final_label"):
             raw_fields["final_label"] = str(payload.get("final_label") or "").upper()
+        if candidate_review:
+            from .candidate_review_staging import bind_and_validate_fields
+            if payload.get("final_label") and raw_fields.get("final_label") != payload["final_label"]:
+                raise ValueError("candidate_review_conflicting_decisions")
+            raw_fields = bind_and_validate_fields(session, item, raw_fields, payload, user=user, submitted=disposition == "submitted")
         try:
             structured_values = validate_annotation_payload(schema, raw_fields, allow_draft=disposition in {"draft", "skipped", "revisit"})
         except SchemaValidationError:
@@ -401,7 +442,8 @@ def save_annotation(
         actor=identity,
         project_id=project.project_id,
         review_item_id=review_item_id,
-        metadata={"assignment_id": assignment_id, "disposition": disposition, "revision": annotation.revision, "schema_id": annotation.schema_id, "schema_hash": annotation.schema_hash},
+        metadata={"assignment_id": assignment_id, "disposition": disposition, "revision": annotation.revision, "schema_id": annotation.schema_id, "schema_hash": annotation.schema_hash,
+                  **({"response_origin": "SOFTWARE_FIXTURE", "scientific_authorization": False} if candidate_review else {})},
         request_id=request_id,
         ip_hash=ip_hash,
         session_hash=session_hash,

@@ -429,8 +429,11 @@ def run_comparison(request, ledger, records, *, bindings):
     for p in assessments:
         if p.left not in lookup or p.right not in lookup: raise ValueError('pair_proposition_not_present')
     decisions = {frozenset((p.left, p.right)): p for p in assessments}
+    limit = request.get('max_pairs')
+    if limit is not None and (type(limit) is not int or limit < 0): raise ValueError('invalid_max_pairs')
     pairs = []
     for a, b in combinations(props, 2):
+        if limit is not None and len(pairs) >= limit: break
         decision = decisions.get(frozenset((a['key'], b['key'])))
         if decision and decision.left != a['key']: a, b = b, a
         pairs.append(compare_pair(a, b, decision))
@@ -463,7 +466,7 @@ def run_comparison(request, ledger, records, *, bindings):
             'unreported_experiment_scope_count': sum(p['experiment_identity'] is None for p in props if p['publication']['pmcid'] == pmc)}
             for pmc in publications],
         'validation_requirements': [r for h in hypotheses for r in h['validation_requirement_records']],
-        'coverage': {'semantic_assessments_supplied': len(assessments), 'independent_pair_assessments_executed': sum(
+        'coverage': {'pair_capacity': limit, 'unprocessed_pair_count': len(props)*(len(props)-1)//2-len(pairs), 'semantic_assessments_supplied': len(assessments), 'independent_pair_assessments_executed': sum(
             p['independent_publications'] is True and bool(p['axes']) for p in pairs),
             'not_evaluated_pairs': sum(p['qualification'] == 'NOT_EVALUATED' for p in pairs),
             'full_L0_L6_scientific_execution': False, 'independent_biological_validation': False,

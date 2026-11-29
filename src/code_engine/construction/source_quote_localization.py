@@ -174,3 +174,36 @@ def localize_for_quality(raw_quote,document,*,context=None):
         'raw_model_quote':raw_quote,'raw_model_quote_sha256':_sha(raw_quote),
         'original_source_text':raw_quote,'original_source_text_sha256':_sha(raw_quote),
         'permitted_whitespace_differences':[],'original_anchor_id':result['anchor_id']}
+
+
+def verify_localized_quote_audit(raw_quote,record):
+    """Recheck source/quote audit when an existing consumer sees a future claim.
+
+    The full authorized context is bound in its Quality manifest; this preserves
+    the distinction between model quotation and original source through L1 reuse.
+    It neither creates nor verifies any scientific or Quality approval.
+    """
+    try:
+        _require(record['matching_policy_version']==VERSION and record['accepted'] is True,'localization_audit_version')
+        _require(record['raw_model_quote']==raw_quote and _sha(raw_quote)==record['raw_model_quote_sha256'],'raw_model_quote_audit')
+        coords=record['original_source_coordinates'];raw=Path(coords['source_artifact']).read_bytes()
+        _require(hashlib.sha256(raw).hexdigest()==coords['source_sha256'],'localization_source_hash')
+        article=json.loads(raw);a,b=coords['char_start'],coords['char_end'];text=article['sections'][coords['section_index']]['text']
+        _require(type(a) is int and type(b) is int and 0<=a<b<=len(text),'localization_source_coordinates')
+        original=text[a:b]
+        _require(original==record['original_source_text'] and _sha(original)==record['original_source_text_sha256'],'original_source_text_audit')
+        exact=raw_quote.encode()==original.encode()
+        _require(record['exact_match_boolean'] is exact,'exact_boolean_audit')
+        expected=[]
+        if not exact:
+            core=raw_quote.rstrip(' ')
+            _require(bool(core) and len(core)==len(original) and core.replace('\u00a0',' ')==original.replace('\u00a0',' '),'disallowed_quote_difference')
+            for i,(source,model) in enumerate(zip(original,core)):
+                if source!=model:expected.append({'operation':'NBSP_SPACE_EQUIVALENCE','quote_relative_index':i,'body_character_index':record['body_document_start_offset']+i,'source_code_point':f'U+{ord(source):04X}','model_code_point':f'U+{ord(model):04X}'})
+            if len(core)!=len(raw_quote):expected.append({'operation':'IGNORE_MODEL_TRAILING_U0020_AT_QUOTE_BOUNDARY','quote_char_start':len(core),'quote_char_end':len(raw_quote),'count':len(raw_quote)-len(core)})
+        _require(expected==record['permitted_whitespace_differences'],'whitespace_operation_audit')
+        _require(record['localization_status']==('EXACT_SOURCE_MATCH' if exact else 'PERMITTED_WHITESPACE_EQUIVALENT'),'localization_status_audit')
+        return original
+    except SourceQuoteLocalizationError:raise
+    except (KeyError,TypeError,ValueError,OSError,IndexError) as exc:
+        raise SourceQuoteLocalizationError('SOURCE_ANCHOR_INTEGRITY_FAILURE',type(exc).__name__) from exc

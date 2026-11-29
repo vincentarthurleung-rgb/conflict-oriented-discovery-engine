@@ -227,7 +227,9 @@ class PilotCaseExecutor:
                     return cached['response']
                 return model_uncached(stage,key,payload,cache_key)
         try:
-            if request['evidence_mode'] not in ('authentic_seen_replay','authorized_new_pilot'):raise CaseIntegrity('invalid_execution_mode')
+            if request['evidence_mode'] not in ('authentic_seen_replay','authorized_new_pilot','development_research_run'):raise CaseIntegrity('invalid_execution_mode')
+            if request['evidence_mode']=='development_research_run' and request.get('scope',{}).get('review_scope')!='DEVELOPMENT_RESEARCH_RUN':raise CaseIntegrity('development_review_scope_required')
+            if request['evidence_mode']=='development_research_run' and (getattr(self.budget,'authorization_scope',None)!='single_case_research_model_spend' or getattr(self.budget,'case_id',None)!=cid):raise CaseIntegrity('single_case_research_budget_required_no_pilot_budget_reuse')
             if request['evidence_mode']=='authorized_new_pilot' and (self.backend.fixture or self.budget.offline):raise CaseIntegrity('offline_fixture_cannot_execute_new_pilot')
             for stage in STAGES[:-2]:
                 active=stage
@@ -243,7 +245,10 @@ class PilotCaseExecutor:
                     sources=[]
                     for spec in self.backend.select_sources(request):
                         identity=spec['identity'];binding=spec['binding']
-                        if request['evidence_mode']=='authorized_new_pilot':self.seen.register_exposure(identity,spec.get('exposure_work_id',cid))
+                        if request['evidence_mode']=='development_research_run':
+                            if request.get('scope',{}).get('review_scope')!='DEVELOPMENT_RESEARCH_RUN':raise CaseIntegrity('development_review_scope_required')
+                            self.seen.check_source_identity(identity)
+                        elif request['evidence_mode']=='authorized_new_pilot':self.seen.register_exposure(identity,spec.get('exposure_work_id',cid))
                         else:
                             try:self.seen.check_source_identity(identity)
                             except SeenBlocked as e:

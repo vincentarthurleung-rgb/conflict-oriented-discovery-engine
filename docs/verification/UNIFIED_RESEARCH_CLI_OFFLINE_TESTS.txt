@@ -1,0 +1,16 @@
+Command (from repository root):
+.venv-research313/bin/python -B -m pytest -q --tb=short -p no:cacheprovider tests/test_unified_research_cli.py tests/test_case_to_atlas_orchestration.py tests/test_builder_quality_bridge.py tests/test_builder_quality_bridge_v2.py tests/test_pilot_unlimited_integration.py tests/test_atlas_candidate_review_staging.py tests/test_cli_run_resume.py tests/test_pilot_linkage_integration.py
+
+Exit: 0
+Killed: false
+
+STDOUT
+........................................................................ [ 52%]
+.................................................................        [100%]
+137 passed in 61.46s (0:01:01)
+
+STDERR
+
+
+Protected file hashes checked: 21
+Changed protected files: []

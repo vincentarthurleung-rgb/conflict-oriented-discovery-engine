@@ -11,6 +11,7 @@ from code_engine.construction.builder_quality_bridge import (
 )
 from code_engine.normalization.resolver import ResolverCascade
 from code_engine.schemas.l1_extraction import L1ExtractedClaim
+from code_engine.construction.source_quote_localization import verify_localized_quote_audit
 
 
 def normalize_reviewable_builder_claims(claims: list[dict], resolver: ResolverCascade | None = None) -> list[dict]:
@@ -25,9 +26,13 @@ def normalize_reviewable_builder_claims(claims: list[dict], resolver: ResolverCa
             require(value.get(projected) == candidate.get(original), "CLAIM_PROJECTION_MISMATCH:" + projected)
         exact = (candidate.get("construction_evidence_span") or {}).get("exact_text")
         span = value.get("evidence_span") or {}
-        require(exact and claim.evidence_quote == claim.evidence_sentence == span.get("exact_text") == exact, "CLAIM_EVIDENCE_BINDING_MISMATCH")
+        localization = value.get("source_quote_localization")
+        source_text = verify_localized_quote_audit(exact, localization) if localization is not None else exact
+        require(exact and claim.evidence_quote == claim.evidence_sentence == span.get("exact_text") == source_text, "CLAIM_EVIDENCE_BINDING_MISMATCH")
         start, end = span.get("start_offset"), span.get("end_offset")
-        require(type(start) is int and type(end) is int and 0 <= start < end and end-start == len(exact), "CLAIM_OFFSET_BINDING_MISMATCH")
+        require(type(start) is int and type(end) is int and 0 <= start < end and end-start == len(source_text), "CLAIM_OFFSET_BINDING_MISMATCH")
+        if localization is not None:
+            require(start == localization['body_document_start_offset'] and end == localization['body_document_end_offset'] and claim.chunk_id == localization['original_anchor_id'], "CLAIM_LOCALIZATION_BINDING_MISMATCH")
         require(claim.chunk_id == span.get("anchor_id"), "CLAIM_ANCHOR_BINDING_MISMATCH")
         require(all(claim.context.get(k) == candidate.get(k) for k in (
             "species", "biological_unit", "intrinsic_conditioning", "intrinsic_therapy_context", "intrinsic_disease_or_genotype_context")), "CLAIM_CONTEXT_BINDING_MISMATCH")

@@ -1,0 +1,8 @@
+name: code_research
+channels:
+  - conda-forge
+dependencies:
+  - python=3.13.12
+  - pip
+  - pip:
+      - -e .[dev]
