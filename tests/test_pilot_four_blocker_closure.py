@@ -4,7 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import pytest
 from code_engine.orchestration.pilot_budget import ModelBudget,BudgetStop,cost_nusd
-from code_engine.orchestration.pilot_case import PilotCaseExecutor,STAGES
+from code_engine.orchestration.pilot_case import PilotCaseExecutor
+from code_engine.orchestration.pilot_delivery import STAGES_V5
 from code_engine.orchestration.pilot_delivery import validate_case_package
 from code_engine.corpus.historical_seen import HistoricalSeen,SeenBlocked,digest
 from tests.pilot_offline_support import FrozenSourcesBackend,fixture_budget,request
@@ -59,7 +60,8 @@ def test_case_unified_same_source_lineage_and_replay(tmp_path,seen):
  backend=FrozenSourcesBackend();budget=ModelBudget(tmp_path/'billing.db',fixture_budget(),offline=True)
  executor=PilotCaseExecutor(tmp_path/'cases',seen,budget,backend);r=request('authentic-case');p=executor.run(r)
  assert p['terminal_state']=='NO_CONTRADICTION_AFTER_COMPARISON',p['reason']
- assert [s['stage'] for s in p['run_manifest']['stages']]==list(STAGES)
+ assert p['run_manifest']['stage_contract_version']=='case_stages_v5'
+ assert [s['stage'] for s in p['run_manifest']['stages']]==list(STAGES_V5)
  assert all(s['case_id']=='authentic-case' for s in p['run_manifest']['stages'])
  assert all(s['status']=='executed' for s in p['run_manifest']['stages'] if s['stage']!='hypothesis')
  assert p['pair_packages'][0]['alignment']['hypotheses']==[]
@@ -77,7 +79,8 @@ def test_all_failed_outcomes_are_deliverable(tmp_path,seen,name,count,fail,incom
  p=PilotCaseExecutor(tmp_path/'cases',seen,budget,backend).run(request(name,count))
  assert p['terminal_state']==expected,p['reason'];validate_case_package(p)
  assert (tmp_path/'cases'/name/'manual_review_queue.jsonl').is_file()
- assert len(p['run_manifest']['stages'])==len(STAGES)
+ assert p['run_manifest']['stage_contract_version']=='case_stages_v5'
+ assert [s['stage'] for s in p['run_manifest']['stages']]==list(STAGES_V5)
 
 
 def test_budget_stop_case_is_deliverable(tmp_path,seen):
@@ -109,7 +112,8 @@ def test_interrupted_model_dispatch_recovers_terminal_not_paid_retry(tmp_path,se
  restored=ModelBudget(tmp_path/'billing.db',cfg,offline=True)
  p=PilotCaseExecutor(tmp_path/'cases',seen,restored,backend).run(r)
  assert p['terminal_state']=='MODEL_FAILED';assert p['costs']['accounted_nusd']==reserved
- assert len(p['run_manifest']['stages'])==len(STAGES);validate_case_package(p)
+ assert p['run_manifest']['stage_contract_version']=='case_stages_v5'
+ assert [s['stage'] for s in p['run_manifest']['stages']]==list(STAGES_V5);validate_case_package(p)
 
 
 def test_noncomparable_authentic_pair_has_honest_delivery(tmp_path,seen):

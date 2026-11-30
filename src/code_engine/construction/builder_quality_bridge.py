@@ -58,6 +58,34 @@ def _strict_json(raw: bytes) -> dict[str, Any]:
     return value
 
 
+def prepare_quality_candidates(parsed, document, private_source_token, private_identity, *, localization_context=None):
+    """Use identical deduplication, localization and leakage gates on both joins."""
+    by_id = {}
+    survivors = []
+    localizations = []
+    for position, candidate in enumerate(parsed["candidates"]):
+        cid = candidate_id(private_source_token, candidate)
+        if cid in by_id:
+            require(by_id[cid]["candidate"] == candidate, "CANDIDATE_ID_COLLISION")
+            by_id[cid]["original_array_positions"].append(position)
+            continue
+        location = localize_for_quality(candidate["construction_evidence_span"]["exact_text"], document, context=localization_context)
+        localizations.append({"candidate_id": cid, "candidate_payload_sha256": sha(canonical(candidate)), "localization": location})
+        record = {"candidate": candidate, "location": location, "original_array_positions": [position]}
+        by_id[cid] = record
+        start, end = location["body_document_start_offset"], location["body_document_end_offset"]
+        sentence = prechecks.evidence_sentence(document["body_text"], start, end)
+        if leakage_failed(candidate["neutral_proposition"], private_identity["title_1"], sentence):
+            continue
+        enriched = copy.deepcopy(candidate)
+        enriched["construction_evidence_span"] = {"source_field": "body", "start_offset": start, "end_offset": end,
+                                                   "exact_text": location["original_source_text"]}
+        survivors.append({"candidate_id": cid, "candidate_payload_sha256": sha(canonical(candidate)), "candidate": enriched,
+                          "original_array_positions": record["original_array_positions"]})
+    survivors.sort(key=lambda r: (r["candidate_payload_sha256"], r["candidate_id"]))
+    return by_id, survivors, localizations
+
+
 def project_quality_accepted_builder_claims(
     *, document: dict, private_source_token: str, source_identity: dict,
     private_identity: dict, builder_request_manifest: dict,
@@ -101,29 +129,8 @@ def project_quality_accepted_builder_claims(
         require(qm.get("source_quote_localization_policy") == LOCALIZATION_VERSION and
                 qm.get("source_localization_context_sha256") == sha(canonical(localization_context)), "SOURCE_LOCALIZATION_CONTEXT_MISMATCH")
         require(localization_context.get("source_identity") == {k: str(source_identity[k]) for k in ("pmcid", "pmid")}, "SOURCE_LOCALIZATION_IDENTITY_MISMATCH")
-    by_id: dict[str, dict] = {}
-    survivors = []
-    localizations = []
-    for position, candidate in enumerate(parsed["candidates"]):
-        cid = candidate_id(private_source_token, candidate)
-        if cid in by_id:
-            require(by_id[cid]["candidate"] == candidate, "CANDIDATE_ID_COLLISION")
-            by_id[cid]["original_array_positions"].append(position)
-            continue
-        location = localize_for_quality(candidate["construction_evidence_span"]["exact_text"], document, context=localization_context)
-        localizations.append({"candidate_id": cid, "candidate_payload_sha256": sha(canonical(candidate)), "localization": location})
-        record = {"candidate": candidate, "location": location, "original_array_positions": [position]}
-        by_id[cid] = record
-        start, end = location["body_document_start_offset"], location["body_document_end_offset"]
-        sentence = prechecks.evidence_sentence(document["body_text"], start, end)
-        if leakage_failed(candidate["neutral_proposition"], private_identity["title_1"], sentence):
-            continue
-        enriched = copy.deepcopy(candidate)
-        enriched["construction_evidence_span"] = {"source_field": "body", "start_offset": start, "end_offset": end,
-                                                   "exact_text": location["original_source_text"]}
-        survivors.append({"candidate_id": cid, "candidate_payload_sha256": sha(canonical(candidate)), "candidate": enriched,
-                          "original_array_positions": record["original_array_positions"]})
-    survivors.sort(key=lambda r: (r["candidate_payload_sha256"], r["candidate_id"]))
+    by_id, survivors, localizations = prepare_quality_candidates(
+        parsed, document, private_source_token, private_identity, localization_context=localization_context)
     expected_payload = prechecks.build_quality_payload(private_source_token, survivors, document, private_identity)
     if localization_context is not None:
         require(localizations == qm.get("source_quote_localizations"), "SOURCE_LOCALIZATION_AUDIT_MISMATCH")

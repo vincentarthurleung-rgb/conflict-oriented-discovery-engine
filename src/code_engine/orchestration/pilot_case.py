@@ -166,7 +166,10 @@ class PilotCaseExecutor:
                     self.model_cache.intent(cache_key,cid,rid);self.budget.dispatch(rid)
                     try:raw=self.backend.dispatch_raw(m['provider'],body)
                     except TimeoutError as error:
-                        if not getattr(error,'safe_to_retry',False):raise ModelFailure('unknown_paid_dispatch_requires_reconciliation; no automatic resend') from error
+                        if not getattr(error,'safe_to_retry',False) or getattr(error,'http_status',None)!=429:raise ModelFailure('unknown_paid_dispatch_requires_reconciliation; no automatic resend') from error
+                        rejection={'provider':m['provider'],'model':m['model'],'http_status':error.http_status,'reason':str(error),'raw_request_identity':identity}
+                        self.budget.record_rejected_attempt(rid,rejection)
+                        save(stage+'_'+key+'_rejected_attempt_'+str(attempt)+'.json',{'request_id':rid,**rejection,'full_cost_reservation_retained':True})
                         self.model_cache.rejected_attempt(cache_key)
                         if attempt==self.budget.config['max_attempts']:raise ModelFailure('known_rejection_retry_exhausted') from error
                         if hasattr(self.backend,'retry_wait'):self.backend.retry_wait(error)
@@ -193,10 +196,14 @@ class PilotCaseExecutor:
                 try:
                     response,usage=self.backend.complete(stage,key,payload,provider=m['provider'],model=m['model'],max_output_tokens=m['max_output_tokens'])
                 except TimeoutError as e:
-                    if not getattr(e,'safe_to_retry',False):raise ModelFailure('unknown_paid_dispatch_requires_reconciliation; no automatic resend') from e
+                    if not getattr(e,'safe_to_retry',False) or getattr(e,'http_status',None)!=429:raise ModelFailure('unknown_paid_dispatch_requires_reconciliation; no automatic resend') from e
+                    rejection={'provider':m['provider'],'model':m['model'],'http_status':e.http_status,'reason':str(e)}
+                    self.budget.record_rejected_attempt(rid,rejection)
+                    save(stage+'_'+key+'_rejected_attempt_'+str(attempt)+'.json',{'request_id':rid,**rejection,'full_cost_reservation_retained':True})
+                    self.model_cache.rejected_attempt(cache_key)
                     if attempt==self.budget.config['max_attempts']:raise ModelFailure('transient_model_retry_exhausted')
                     if hasattr(self.backend,'retry_wait'):self.backend.retry_wait(e)
-                    continue # Unknown spend is retained at its full reservation.
+                    continue # Known rejection remains accounted at its full reservation.
                 except Exception as e:raise ModelFailure(stage+':'+str(e)) from e
                 self.budget.settle(rid,usage)
                 self.model_cache.store(cache_key,{'origin_case_id':cid,'request_id':rid,'response':response,'usage':usage})

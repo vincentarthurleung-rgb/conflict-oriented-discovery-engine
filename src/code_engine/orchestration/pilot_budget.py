@@ -51,6 +51,7 @@ class ModelBudget:
         with self.tx() as db:
             db.execute('CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS requests(request_id TEXT PRIMARY KEY,case_id TEXT NOT NULL,logical_id TEXT NOT NULL,attempt INTEGER NOT NULL,model_key TEXT NOT NULL,reserved INTEGER NOT NULL,charged INTEGER,state TEXT NOT NULL,input_tokens INTEGER,output_tokens INTEGER,UNIQUE(case_id,logical_id,attempt))')
+            db.execute('CREATE TABLE IF NOT EXISTS request_rejections(request_id TEXT PRIMARY KEY,evidence TEXT NOT NULL)')
             old=db.execute("SELECT value FROM metadata WHERE key='config_hash'").fetchone()
             if old and old[0]!=self.fingerprint:raise BudgetStop('budget_configuration_changed')
             db.execute("INSERT OR IGNORE INTO metadata VALUES('config_hash',?)",(self.fingerprint,))
@@ -99,6 +100,21 @@ class ModelBudget:
             if reason:raise BudgetStop(reason)
             if db.execute("UPDATE requests SET state='DISPATCHED' WHERE request_id=? AND state='RESERVED'",(rid,)).rowcount!=1:raise BudgetStop('dispatch_not_new_reservation')
 
+    def record_rejected_attempt(self,rid,evidence):
+        """Record a bound HTTP 429; retain the full reservation, never assert free usage."""
+        with self.tx() as db:
+            reason=db.execute("SELECT value FROM metadata WHERE key='blocked'").fetchone()[0]
+            if reason:raise BudgetStop(reason)
+            row=db.execute('SELECT * FROM requests WHERE request_id=?',(rid,)).fetchone()
+            if not row or row['state']!='DISPATCHED':raise BudgetStop('rejection_without_dispatch_or_duplicate')
+            model=self.models[row['model_key']]
+            if (type(evidence.get('http_status')) is not int or evidence['http_status']!=429
+                    or evidence.get('provider')!=model['provider'] or evidence.get('model')!=model['model']
+                    or not isinstance(evidence.get('reason'),str) or not evidence['reason']):
+                raise BudgetStop('unverified_provider_rejection')
+            db.execute('INSERT INTO request_rejections VALUES(?,?)',(rid,canonical_json(evidence)))
+            db.execute("UPDATE requests SET state='REJECTED' WHERE request_id=?",(rid,))
+
     def settle(self,rid,usage):
         reason=None
         with self.tx() as db:
@@ -122,7 +138,9 @@ class ModelBudget:
             rows=[dict(r) for r in db.execute('SELECT * FROM requests'+(' WHERE case_id=?' if case_id else '')+' ORDER BY request_id',(case_id,) if case_id else ())]
             blocked=db.execute("SELECT value FROM metadata WHERE key='blocked'").fetchone()[0]
             funding=[json.loads(r[0]) for r in db.execute('SELECT payload FROM allowances')]
-        return {'config_sha256':self.fingerprint,'case_id':case_id,'requests':rows,'accounted_nusd':sum(r['charged'] if r['charged'] is not None else r['reserved'] for r in rows),'blocked_reason':blocked,'currency':'USD','fixture_accounting_not_actual_API_spend':self.offline,'funding_tranches':funding}
+            rejected=[{'request_id':r['request_id'],'evidence':json.loads(r['evidence'])} for r in db.execute(
+                'SELECT e.* FROM request_rejections e JOIN requests r ON e.request_id=r.request_id'+(' WHERE r.case_id=?' if case_id else '')+' ORDER BY e.request_id',(case_id,) if case_id else ())]
+        return {'config_sha256':self.fingerprint,'case_id':case_id,'requests':rows,'accounted_nusd':sum(r['charged'] if r['charged'] is not None else r['reserved'] for r in rows),'blocked_reason':blocked,'currency':'USD','fixture_accounting_not_actual_API_spend':self.offline,'funding_tranches':funding,'rejected_attempts':rejected}
 
     def add_authorized_tranche(self,approval:dict):
         """A cap increase is separate, explicit and immutable; never zero usage."""

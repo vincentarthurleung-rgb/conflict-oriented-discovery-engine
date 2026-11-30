@@ -107,7 +107,7 @@ def test_known_429_rejection_can_use_only_reserved_retry(tmp_path,seen):
     backend,cfg=existing_backend(tmp_path);send=backend.transport.send;rejections=[]
     def once(*args):
         if not rejections:
-            rejections.append(1);raise RetryableProviderFailure('SOFTWARE known 429',safe_to_retry=True)
+            rejections.append(1);raise RetryableProviderFailure('SOFTWARE known 429',safe_to_retry=True,http_status=429)
         return send(*args)
     backend.transport.send=once
     p=PilotCaseExecutor(tmp_path/'cases',seen,ModelBudget(tmp_path/'b.db',cfg,offline=True),backend).run(req('REJECTED'))

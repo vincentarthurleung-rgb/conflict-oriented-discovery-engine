@@ -19,10 +19,11 @@ from code_engine.fulltext.source_windows import grouped_plan_windows,verify_plan
 from code_engine.extraction_assets.experimental_core.assembly import assemble_v3
 from code_engine.fulltext.fulltext_l1_draft_hydration_v3 import TrustedDraftContextV3,hydrate_draft_response_v3
 from code_engine.domain.extraction_routing import prepare_v3_prompt,routed_v3_preflight,paper_design,implementation_identity
+from code_engine.construction.source_quote_localization import context_from_window
 
 class RetryableProviderFailure(TimeoutError):
- def __init__(self,reason,retry_after=0,*,safe_to_retry=False):
-  super().__init__(reason);self.retry_after=retry_after;self.safe_to_retry=safe_to_retry
+ def __init__(self,reason,retry_after=0,*,safe_to_retry=False,http_status=None):
+  super().__init__(reason);self.retry_after=retry_after;self.safe_to_retry=safe_to_retry;self.http_status=http_status
 
 class PilotProviderTransport:
  fixture=False
@@ -45,7 +46,7 @@ class PilotProviderTransport:
     try:delay=float(e.response.headers.get('Retry-After','1'))
     except ValueError:raise RuntimeError('rate_limit_retry_time_unverifiable') from e
     if not 0<=delay<=30:raise RuntimeError('rate_limit_requires_later_resource_resume') from e
-    raise RetryableProviderFailure('single_provider_retryable_status:'+str(e.response.status_code),delay,safe_to_retry=e.response.status_code==429) from e
+    raise RetryableProviderFailure('single_provider_retryable_status:'+str(e.response.status_code),delay,safe_to_retry=e.response.status_code==429,http_status=e.response.status_code) from e
    raise
 
 class ExistingStagesBackend:
@@ -121,7 +122,16 @@ class ExistingStagesBackend:
   plan=grouped_plan_windows(source['article'],spec['binding']['source_sha256'],max_chars=min(16000,room),overlap_chars=min(256,max(0,min(16000,room)//8)),routing_domain=self.question_domain or 'general_biomedical')
   verify_plan_accounting(source['article'],plan)
   self._windowplans[spec['identity']['pmcid']]=plan
-  return [{'source':spec,'token':source['token'],'document':construction_window(w,source['token']),'private_identity':{**spec['identity'],'title_1':source['article'].get('title','')},'window':w} for w in plan['windows']]
+  bundles=[]
+  for w in plan['windows']:
+   document=construction_window(w,source['token'])
+   bundle={'source':spec,'token':source['token'],'document':document,'private_identity':{**spec['identity'],'title_1':source['article'].get('title','')},'window':w}
+   # The existing BODY policy authorizes source sections only. Abstract-only
+   # windows retain exact matching; do not invent section coordinates for them.
+   if all(type(f['section_index']) is int for f in w.get('fragments',[w])):
+    bundle['source_localization_context']=context_from_window(document,w,source_artifact=spec['article_path'],expected_source_sha256=spec['binding']['source_sha256'],authorized_anchor_ids=[p['span_id'] for p in document['paragraphs']])
+   bundles.append(bundle)
+  return bundles
  def builder_request(self,b):
   # Reuse request preparation only; there are no replay candidates here.
   m=FrozenReplayBackend.builder_request(self,b);original=json.loads(self.bmfile.read_text())

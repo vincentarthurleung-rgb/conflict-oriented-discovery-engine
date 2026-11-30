@@ -34,7 +34,8 @@ class ResearchBudget(ModelBudget):
     def snapshot(self, case_id=None):
         s = super().snapshot(case_id)
         s.update(settled_nusd=sum(r["charged"] or 0 for r in s["requests"]),
-                 reserved_nusd=sum(r["reserved"] for r in s["requests"] if r["state"] == "RESERVED"),
+                 reserved_nusd=sum(r["reserved"] for r in s["requests"] if r["state"] in ("RESERVED","REJECTED")),
+                 known_rejection_reserved_nusd=sum(r["reserved"] for r in s["requests"] if r["state"] == "REJECTED"),
                  unknown_nusd=sum(r["reserved"] for r in s["requests"] if r["state"] in ("DISPATCHED", "UNVERIFIABLE_SPEND")),
                  authorization_scope=self.authorization_scope, max_dispatches=self.config["max_dispatches"])
         return s
