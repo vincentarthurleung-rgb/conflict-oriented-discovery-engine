@@ -1,5 +1,17 @@
 # Unified Research CLI：集成后的当前 readiness
 
+## 2026-11-30 提取资产接线
+
+统一入口默认 V3 已连接 `extraction_assets` 的原始字节归档、源窗口快照、调用台账、解析候选、字段证据、覆盖与零 API 补提取规划。已验证缓存复用时重跑当前解析器，不重复调用供应商；旧对象缓存明确保留原始字节证据缺口。V3 原文绑定的 Context 候选接入现有字段、标准化视图、合并诊断和 scoped authority 模型，保留 unknown/unresolved。
+
+`configure --enable-joint-extraction-v2-candidate` 另外启用独立预算的 Observation + Context V2 候选请求，默认关闭、默认提取仍为 V3。V2 严格校验窗口引用、逐字证据、本地 ID、组件引用和比较基线；不把 scope 共享条件自动复制到观察，也不转为正式 Core。报告与隔离 Atlas 页面展示这三类资产。V2 生产合同继续 `not_activated`，真实 smoke 尚待单独验证。
+
+V2 适配器明确绑定当前仓库 V2 schema 的 SHA-256，并将其写入请求和候选结果；schema 改变时在发请求前阻断，要求审阅适配器。相关实现与合同进入派生包依赖指纹，避免新代码沿用旧解析结果。
+
+Context 候选不能签发独立科学审核或下游权限；Core 软件准入和 Context 独立审核仍是两道门。完整正式 L4/L5 状态仍为未完成。运行与启用说明见 `docs/ONE_CASE_QUICKSTART.md` 的同日更新。
+
+验证：23 个相关测试文件 **492 passed**；最终合同绑定与字段来源修订后，提取专项分组复测 **20 passed**（17 个合同/资产/权限用例，以及 3 个完整统一入口与恢复用例，包含有效/无效 V2）。默认 V3、V2 候选失败保留 V3、精确字节归档、旧缓存来源缺口和恢复不新增请求均有离线验证。`git diff --check`、Python AST 与审核页 JavaScript 语法检查通过；没有真实模型调用、真实 V2 smoke 或科学权限签发。
+
 ## 2026-11-30 前段接口修复
 
 - 真实 BODY 窗口现在生成并传递已有的来源定位上下文，允许既有策略内的 NBSP/SPACE 等价定位；原文、模型引文、坐标与操作审计分别保留。摘要窗口继续精确匹配，不借用 BODY 定位权限。

@@ -137,7 +137,7 @@ def frozen_scientific_inputs(run, request):
 def execute_modern(run, request, budget, catalog, registry, transport, *, frozen_inputs=None):
     frozen_inputs = frozen_inputs or frozen_scientific_inputs(run, request)
     pricing = {s: budget.models[s] for s in ("builder_v4", "quality_v2", "experimental_v3_core")}
-    for stage in ('scientific_inclusion_model','scientific_comparison_model'):
+    for stage in ('scientific_inclusion_model','scientific_comparison_model','joint_extraction_v2_candidate'):
         if stage in budget.models: pricing[stage] = budget.models[stage]
     if "source_grounded_linkage" in budget.models:
         pricing["source_grounded_linkage"] = budget.models["source_grounded_linkage"]
@@ -157,6 +157,7 @@ def execute_modern(run, request, budget, catalog, registry, transport, *, frozen
         if len(values) == 1 and isinstance(values[0], str) and values[0].strip(): modern['scientific_scope'][dimension] = values[0]
         else: modern['unresolved_scientific_scope'][dimension]={'state':'UNKNOWN_OR_AMBIGUOUS','intake_values':values}
     modern['assessment_generation'] = 'native_source_assessment_generation_v1'
+    modern['preserve_extraction_assets'] = True
     package = PilotCaseExecutor(run / "science", registry, budget, backend,
         model_cache=SourceModelCache(run.parents[1] / "shared_model_cache")).run(modern)
     return package

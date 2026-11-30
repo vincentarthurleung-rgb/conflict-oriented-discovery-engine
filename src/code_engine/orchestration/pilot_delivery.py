@@ -22,6 +22,9 @@ STAGES=tuple(x for stage in STAGES_V5 for x in ((stage,'observation_applicabilit
     ('scientific_comparison_generation',stage) if stage=='shadow_alignment' else
     (stage,'formal_qualification_dispatch') if stage=='contradiction_classification' else (stage,)))
 
+STAGES_V7=tuple(x for stage in STAGES for x in ((stage,'machine_scientific_admission') if stage=='source_grounded_linkage' else
+    (stage,'machine_publication') if stage=='hypothesis' else (stage,)))
+
 def make_case_package(manifest:dict,*,pairs:list[dict],artifacts:list[dict],costs:dict)->dict:
     package={**ShadowAuthority().model_dump(mode='json'),'schema_version':'ai_provisional_case_attempt_v1',
              'case_id':manifest['case_id'],'evidence_mode':manifest['evidence_mode'],
@@ -46,7 +49,7 @@ def validate_case_package(p):
         if s['case_id']!=p['case_id'] or s['status'] not in STAGE_STATES or not s['reason'] or s['previous_sha256']!=previous:raise ValueError('case_stage_lineage_invalid')
         if content_hash({k:v for k,v in s.items() if k!='stage_sha256'})!=s['stage_sha256']:raise ValueError('case_stage_hash_mismatch')
         previous=s['stage_sha256'];stage_names.append(s['stage'])
-    expected={'case_stages_v6':STAGES,'case_stages_v5':STAGES_V5,'case_stages_v4':STAGES_V4,'case_stages_v3':STAGES_V3,'case_stages_v2':STAGES_V2}.get(m.get('stage_contract_version'),STAGES_V1)
+    expected={'case_stages_v7':STAGES_V7,'case_stages_v6':STAGES,'case_stages_v5':STAGES_V5,'case_stages_v4':STAGES_V4,'case_stages_v3':STAGES_V3,'case_stages_v2':STAGES_V2}.get(m.get('stage_contract_version'),STAGES_V1)
     if tuple(stage_names)!=expected or previous!=m['stage_chain_tip']:raise ValueError('case_stage_chain_invalid')
     for a in p['artifacts']:
         import hashlib

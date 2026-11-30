@@ -141,6 +141,7 @@ def dispatch_eligible(request, comparison, records):
             for record in (a,b):
                 # Recompute structural checks and formal admission, not cached readiness booleans.
                 prepared=prepare_experimental_handoff(json.loads(Path(record['core']).read_text()),Path(record['core']))
+                prepared['machine_review_authorization']=record.get('machine_review_authorization')
                 gate=core_graph_eligibility(prepared);gates.append(gate)
                 audits.append({'core_gate':gate,'core_audit':prepared.get('experimental_core_handoff_audit')})
             blockers=[reason for g in gates for reason in g['reasons']]
@@ -150,9 +151,15 @@ def dispatch_eligible(request, comparison, records):
                 outcome=diagnostic('BLOCKED_AUTHORIZATION' if auth else 'BLOCKED_SCIENTIFIC_QUALIFICATION',blockers,artifacts={'admission_audits':audits})
                 row.update(L2_5=outcome,L3=diagnostic(outcome['diagnosis'],blockers),L4=diagnostic(outcome['diagnosis'],blockers))
             else:
-                _,q,artifacts=_l3(a,b,*gates)
+                views,q,artifacts=_l3(a,b,*gates)
                 row['L2_5']=diagnostic('ELIGIBLE_AND_EXECUTED',[],artifacts={'alignment':artifacts['alignment']})
                 row['L3']=diagnostic('ELIGIBLE_AND_EXECUTED' if q.qualified_for_l4 else 'BLOCKED_SCIENTIFIC_QUALIFICATION',q.qualification_error_codes,artifacts=artifacts)
+                if q.qualified_for_l4:
+                    from code_engine.orchestration.pilot_context_assets import materialize_authorized_context
+                    for record,view in zip((a,b),views):
+                        if record.get('context_asset_pin') and not record.get('observation_context_pin'):
+                            context_result=materialize_authorized_context(record,view,Path(record['core']).parent/'authorized_context')
+                            artifacts.setdefault('context_materialization',[]).append(context_result)
                 # Existing entry service evaluates actual qualification against
                 # context authority. B4 text never supplies context authority.
                 entry=authorize_entry(qualification=q,authority=build_authority_sidecar(q),

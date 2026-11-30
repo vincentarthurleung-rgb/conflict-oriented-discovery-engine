@@ -25,16 +25,17 @@ class ExtractionAssetService:
         *,
         crash_after_persist: bool = False,
     ) -> tuple[ProviderCallAttempt, Any | None, Exception | None, str]:
-        received = transition(attempt, AttemptStatus.raw_response_received)
         path, digest = self.archive.persist(raw_bytes, attempt.call_dedup_identity)
         raw_identity = self.archive.response_identity(digest, attempt.identity)
-        persisted = transition(
-            received, AttemptStatus.raw_response_persisted,
-            raw_response_identity=raw_identity,
-        )
+        if attempt.status == AttemptStatus.cache_hit:
+            persisted = attempt
+            pending = transition(attempt, AttemptStatus.parse_pending, raw_response_identity=raw_identity)
+        else:
+            received = transition(attempt, AttemptStatus.raw_response_received)
+            persisted = transition(received, AttemptStatus.raw_response_persisted, raw_response_identity=raw_identity)
+            pending = transition(persisted, AttemptStatus.parse_pending)
         if crash_after_persist:
             raise CrashAfterRawPersistence(str(path))
-        pending = transition(persisted, AttemptStatus.parse_pending)
         try:
             parsed = parser(path.read_bytes())
         except Exception as exc:  # audit outcome; never retries the provider

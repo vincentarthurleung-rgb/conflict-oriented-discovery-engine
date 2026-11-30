@@ -60,6 +60,7 @@ class CallLedger:
                 AttemptStatus.raw_response_persisted, AttemptStatus.parse_pending,
                 AttemptStatus.parsed, AttemptStatus.parse_failed,
                 AttemptStatus.validation_pending, AttemptStatus.completed,
+                AttemptStatus.schema_validation_failed, AttemptStatus.scientific_validation_failed,
             }
         ]
         unique = set(matches)

@@ -39,7 +39,7 @@ PAGE = r"""<!doctype html><html lang="zh"><meta charset="utf-8">
 <main style="max-width:1100px;margin:36px auto;padding:24px">
 <h1>单 Case 科研审核</h1><p>DEVELOPMENT_ASSESSMENT · 不产生 Gold 或正式科学准入</p>
 <p id="message"></p><h2>科研问题</h2><p id="question"></p><details><summary>原始执行报告与版本记录</summary><pre id="report" style="white-space:pre-wrap;max-height:600px;overflow:auto"></pre></details>
-<h2>B3 观察适用性与来源</h2><div id="b3"></div><h2>B4 命题比较（候选，非正式资格）</h2><div id="b4"></div><h2>L2.5 / L3 / L4 实际资格与执行</h2><pre id="formal" style="white-space:pre-wrap"></pre><h2>Owner 纠错与备注（开发意见，不签发科学权限）</h2><div id="candidate_notes"></div><h2>Owner 评判</h2><form id="form"><div id="fields"></div>
+<h2>提取资产与上下文（候选）</h2><div id="assets"></div><h2>B3 观察适用性与来源</h2><div id="b3"></div><h2>B4 命题比较（候选，非正式资格）</h2><div id="b4"></div><h2>L2.5 / L3 / L4 实际资格与执行</h2><pre id="formal" style="white-space:pre-wrap"></pre><h2>Owner 纠错与备注（开发意见，不签发科学权限）</h2><div id="candidate_notes"></div><h2>Owner 评判</h2><form id="form"><div id="fields"></div>
 <label>总体判断<select id="label"></select></label><p><label>备注<textarea id="notes" rows="4"></textarea></label></p>
 <label>来源绑定（可多选）<select id="refs" multiple size="8" style="width:100%"></select></label><h3>选中来源的原始内容</h3><pre id="evidence" style="white-space:pre-wrap;max-height:450px;overflow:auto"></pre>
 <p><button>保存开发评判</button></p></form><h2>评判历史</h2><pre id="history"></pre></main>
@@ -55,6 +55,7 @@ el('question').textContent=data.report.question;el('report').textContent=JSON.st
 revision=data.assessment?.revision||0;
 const inv=data.report.evidence_inventory||{};
 function box(parent,title,value){let d=document.createElement('details'),s=document.createElement('summary'),p=document.createElement('pre');s.textContent=title;p.textContent=JSON.stringify(value,null,2);p.style.whiteSpace='pre-wrap';d.append(s,p);parent.append(d)}
+el('assets').replaceChildren();['extraction_assets','context_assets','joint_extraction_v2'].forEach(k=>{if(inv[k])box(el('assets'),k,inv[k])});
 const axisNames={biological_entity:'生物对象',intervention:'干预／暴露',contrast:'实验对比',endpoint:'测量终点',assay:'测量方法',system:'实验体系',conditions:'实验条件',source_support:'来源支持'};
 function table(parent,heads,rows){let t=document.createElement('table');t.style.cssText='width:100%;table-layout:fixed;border-collapse:collapse';let tr=document.createElement('tr');heads.forEach(h=>{let th=document.createElement('th');th.textContent=h;tr.append(th)});t.append(tr);rows.forEach(values=>{let tr=document.createElement('tr');values.forEach(value=>{let td=document.createElement('td');td.style.cssText='vertical-align:top;overflow-wrap:anywhere;border-bottom:1px solid #ddd;padding:8px';if(value instanceof Node)td.append(value);else td.textContent=value??'UNKNOWN';tr.append(td)});t.append(tr)});parent.append(t)}
 function quotes(refs,spans){let node=document.createElement('div');if(!refs?.length)node.textContent='未提供可核验引用';(refs||[]).forEach(id=>{let span=(spans||[]).find(s=>s.evidence_span_id===id);box(node,id,span||{status:'UNKNOWN_REFERENCE'})});return node}

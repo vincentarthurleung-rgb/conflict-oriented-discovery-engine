@@ -58,10 +58,13 @@ def experimental_admission_blocks(row: dict[str, Any]) -> list[str]:
         authorization = "scientific_authorization_not_granted"
     else:
         authorization = "scientific_authorization_provenance_unverifiable"
-    blocks = [authorization]
+    from code_engine.research.machine_authority import current_authority
+    authority = current_authority()
+    verified = authority is not None and authority.accepts_native(row)
+    blocks = [] if verified else [authorization]
     # Human Gold is a separate label, never proof of independent review.
     # Even a true flag/reviewer assertion cannot replace a trusted verifier.
-    blocks.append("independent_scientific_review_unverified")
+    if not verified: blocks.append("independent_scientific_review_unverified")
     audit = row.get("experimental_core_handoff_audit")
     if not isinstance(audit, dict):
         return blocks + ["experimental_core_audit_missing"]

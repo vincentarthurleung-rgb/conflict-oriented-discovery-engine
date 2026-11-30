@@ -27,9 +27,10 @@ class RetryableProviderFailure(TimeoutError):
 
 class PilotProviderTransport:
  fixture=False
+ supports_raw_response_sink=True
  def __init__(self,*,execute_authorized=False,post=None):
   self.authorized=execute_authorized;self.post=post
- def send(self,provider,body):
+ def send(self,provider,body,*,raw_response_sink=None):
   if not self.authorized:raise RuntimeError('paid_model_execution_not_authorized')
   endpoints={'deepseek':('https://api.deepseek.com/v1/chat/completions','DEEPSEEK_API_KEY'),'openai':('https://api.openai.com/v1/chat/completions','OPENAI_API_KEY')}
   url,env=endpoints[provider.casefold()];key=os.environ.get(env)
@@ -38,7 +39,9 @@ class PilotProviderTransport:
    # Explicit no automatic retries; every attempt must get its own reservation.
    with httpx.Client(timeout=httpx.Timeout(connect=20,read=120,write=30,pool=20),transport=httpx.HTTPTransport(retries=0)) as client:
     response=(self.post or client.post)(url,content=canonical_json(body).encode(),headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
-    response.raise_for_status();return response.json()
+    response.raise_for_status()
+    if raw_response_sink is not None:raw_response_sink(response.content)
+    return response.json()
   except httpx.TimeoutException as e:raise RetryableProviderFailure('single_provider_attempt_timed_out') from e
   except httpx.TransportError as e:raise RetryableProviderFailure('single_provider_transport_failure') from e
   except httpx.HTTPStatusError as e:
@@ -91,6 +94,8 @@ class ExistingStagesBackend:
   if not self.fixture:raise ValueError('Work_linkage_replay_is_not_provider_response')
   return {'response':pinned_json(pin)['response'],'proposal_origin':'interactive_Work_source_review_not_provider_linkage_output','artifact':pin}
  def request_routing(self,stage,payload):
+  if stage=='machine_scientific_review':return {'prompt_profile':stage,'policy_sha256':payload['policy_sha256'],'system_b_inputs':False}
+  if stage=='joint_extraction_v2_candidate':return {'prompt_profile':stage,'production_status':'not_activated','scientific_authorization':False}
   if stage=='source_grounded_linkage':return payload['prepared_request']['routing']
   if stage=='experimental_v3_core':
    pmc=payload['article']['pmcid']
@@ -149,6 +154,8 @@ class ExistingStagesBackend:
   return {'response':result,'provenance':'explicit pinned source-bound native annotation; not new model extraction','cost_usd':'0'}
  def input_upper_bound(self,stage,payload):
   m=self.pricing[stage];model=m['model']
+  if stage=='machine_scientific_review':return len(canonical_json(self.prepare_model_request(stage,payload,provider=m['provider'],model=model,max_output_tokens=m['max_output_tokens'])).encode())
+  if stage=='joint_extraction_v2_candidate':return len(canonical_json(self.prepare_model_request(stage,payload,provider=m['provider'],model=model,max_output_tokens=m['max_output_tokens'])).encode())
   if stage=='source_grounded_linkage':return len(canonical_json(payload['prepared_request']['body']).encode())+1024
   if stage in ('scientific_inclusion_model','scientific_comparison_model'):
    body={'model':model,'messages':[{'role':'system','content':payload['prompt']},{'role':'user','content':canonical_json(payload['input'])}],'response_format':{'type':'json_object'},'max_tokens':m['max_output_tokens']}
@@ -163,7 +170,13 @@ class ExistingStagesBackend:
    raise ValueError('frozen_V3_preflight_requires_source_replanning:'+','.join(audit['preflight_reasons']))
   return audit
  def prepare_model_request(self,stage,payload,*,provider,model,max_output_tokens):
-  if stage in ('builder_v4','quality_v2'):
+  if stage=='machine_scientific_review':
+   from code_engine.research.machine_review import request_body
+   body=request_body(payload,model=model,max_output_tokens=max_output_tokens)
+  elif stage=='joint_extraction_v2_candidate':
+   from code_engine.orchestration.pilot_joint_extraction import request_body
+   body=request_body(payload,model=model,max_output_tokens=max_output_tokens)
+  elif stage in ('builder_v4','quality_v2'):
    body=copy.deepcopy(payload)
    if body['model']!=model or provider.casefold()!='deepseek':raise ValueError('frozen_builder_quality_model_provider_mismatch')
   elif stage=='experimental_v3_core':
@@ -185,7 +198,11 @@ class ExistingStagesBackend:
  def raw_request_identity(self,provider,body):
   endpoint={'deepseek':'https://api.deepseek.com/v1/chat/completions','openai':'https://api.openai.com/v1/chat/completions'}[provider.casefold()]
   return {'schema_version':'exact_provider_request_v1','provider':provider.casefold(),'endpoint':endpoint,'body_sha256':content_hash(body),'fixture':self.fixture}
- def dispatch_raw(self,provider,body):return self.transport.send(provider,body)
+ def dispatch_raw(self,provider,body,*,raw_response_sink=None):
+  if raw_response_sink is not None and getattr(self.transport,'supports_raw_response_sink',False):
+   return self.transport.send(provider,body,raw_response_sink=raw_response_sink)
+  if raw_response_sink is not None and not self.fixture:raise ValueError('live_extraction_transport_requires_raw_before_parser_capture')
+  return self.transport.send(provider,body)
  def response_usage(self,stage,raw,*,provider,model):
   usage=raw.get('usage') or {};actual_model=raw.get('model')
   accepted={model,*self.pricing[stage].get('accepted_response_models',[])}
@@ -198,6 +215,12 @@ class ExistingStagesBackend:
   receipt=self.response_usage(stage,raw,provider=provider,model=model)
   return self.derive_response(stage,payload,raw,request_body=body),receipt
  def derive_response(self,stage,payload,raw,*,request_body=None):
+  if stage=='machine_scientific_review':
+   from code_engine.research.machine_review import derive
+   return derive(raw)
+  if stage=='joint_extraction_v2_candidate':
+   from code_engine.orchestration.pilot_joint_extraction import derive
+   return derive(payload,raw)
   if stage in ('scientific_inclusion_model','scientific_comparison_model'):
    try:
     choice=raw['choices'][0];content=choice['message']['content']

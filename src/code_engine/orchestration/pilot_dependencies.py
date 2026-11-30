@@ -15,12 +15,24 @@ DEFAULT_REVIEW_PROMPT = "runs/20261017_code_ai_first_scientific_review_shadow_se
 # Paths are explicit, bounded, and grouped by the effective caller they affect.
 DEPENDENCIES = {
     "executor_and_product": (
+        "orchestration/pilot_extraction_assets.py", "orchestration/pilot_context_assets.py", "orchestration/pilot_joint_extraction.py",
         "orchestration/pilot_assessment_generation.py", "orchestration/pilot_formal_dispatch.py", "orchestration/pilot_dependencies.py", "acquisition/pilot_corpus.py", "orchestration/pilot_runtime.py", "orchestration/pilot_case.py",
         "orchestration/pilot_backend.py", "orchestration/pilot_linkage.py", "orchestration/pilot_inclusion.py", "orchestration/pilot_comparison.py", "orchestration/pilot_semantic_grounding.py", "orchestration/pilot_native_representation.py", "orchestration/pilot_native_proposition_binding.py", "orchestration/pilot_identity_evidence.py", "orchestration/pilot_hif_identity_verification.py", "orchestration/pilot_budget.py",
         "orchestration/pilot_model_cache.py", "orchestration/pilot_delivery.py", "orchestration/component_probe.py",
         "orchestration/pilot_dataset.py", "orchestration/pilot_replay.py",
         "discovery/pilot_acceptance.py", "system_b/annotation_schemas/registry.py",
         "system_b/annotation_schemas/definitions/ai_provisional_case_attempt_v2.json",
+    ),
+    "extraction_asset_lifecycle": (
+        "extraction_assets/service.py", "extraction_assets/archive.py", "extraction_assets/call_ledger.py",
+        "extraction_assets/models.py", "extraction_assets/identities.py", "extraction_assets/replayability.py",
+        "extraction_assets/coverage.py", "extraction_assets/reextraction.py",
+        "extraction_assets/context/models.py", "extraction_assets/context/identities.py",
+        "extraction_assets/context/validation.py", "extraction_assets/context/normalization.py",
+        "extraction_assets/context/service.py", "extraction_assets/context/adapters.py",
+        "extraction_assets/context/consolidation.py", "extraction_assets/context/field_registry.py",
+        "context_attribution/observation_context/models.py", "context_attribution/observation_context/identities.py",
+        "context_attribution/observation_context/validation.py",
     ),
     "intake_routing_windows": (
         "query/intake.py", "query/search_planner.py", "search/search_plan_replay.py", "search/planner_authority_contract_split_v1.py", "query/intent.py", "encoder/semantic_intake.py",
@@ -87,6 +99,8 @@ DEPENDENCIES = {
     ),
 }
 REPOSITORY_DEPENDENCIES = (
+    "docs/contracts/research_grade_observation_context_extraction_contract_v2.schema.json",
+    "docs/contracts/research_grade_observation_context_extraction_contract_v2.md",
     "docs/contracts/source_quote_localization_whitespace_v1.md",
     "docs/contracts/dose_stratified_direction_reversal_v1.md",
     "docs/contracts/dose_stratified_direction_reversal_v1.schema.json",

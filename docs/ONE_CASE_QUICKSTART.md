@@ -1,5 +1,13 @@
 # 单 Case 最少操作手册
 
+## 2026-11-30 提取资产与 V2 候选路径
+
+统一研究入口继续默认使用 Experimental V3。新运行自动留存提取源窗口、请求、解析前的原始响应字节、解析候选、字段证据、覆盖台账和按源窗口去重的补提取需求。补提取需求只供审阅，不自动发送请求。旧缓存仅有 JSON 对象时，明确标记为重建快照，不补造原始字节来源。
+
+需要额外运行 Observation + Context V2 候选提取时，在新 `configure` 命令中加入 `--enable-joint-extraction-v2-candidate`。它添加独立预算项 `joint_extraction_v2_candidate`，每个符合前置条件的源窗口增加一次候选请求；V3 继续执行。新配置须按原流程单独批准，旧批准不会扩展。V2 默认关闭，仍为 `not_activated`，尚未通过真实 smoke；其输出不替换 V3、不转换为正式 Core，也不影响 B3/L3/L4 的科学资格。候选校验失败会保留有效的 V3 记录；预算和未知发送错误继续阻断运行。
+
+V3 Context 字段与 V2 scope/local Context 都进入既有 Context 资产模型，保留原文、引用、未知值和未解决的标准化状态。共享 scope 不自动传播。报告及隔离 Atlas 页面可查看 `extraction_assets`、`context_assets` 和 `joint_extraction_v2`。这些都是候选资产；即使 Core 软件准入通过，仍需可信独立 Context 审核，不能据此生成正式 L4 权威 Context。本次没有发送真实模型请求，也未完成正式 L4/L5 科研全链验收。
+
 ## 2026-11-29 B3/B4 与资格分派更新
 
 本次变更保留统一 `python -m code_engine.cli.research run`。运行顺序新增：
