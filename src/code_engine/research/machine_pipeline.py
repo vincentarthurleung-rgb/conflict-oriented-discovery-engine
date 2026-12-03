@@ -1,5 +1,6 @@
 """System A native admission and qualification-driven, source-bound L4 execution."""
 from pathlib import Path
+from .publication_identity import publication_key
 import json
 from pydantic import BaseModel, ConfigDict
 
@@ -229,7 +230,7 @@ def dispatch_machine(request,comparison,records,model_call,directory):
                     ga,gb=[core_graph_eligibility(r['prepared']) for r in (a,b)]
                     if all(g['eligible'] and g['conflict_eligible'] for g in (ga,gb)) and ga['sign']==gb['sign'] and ga['sign'] in (-1,1):
                         decision.update(status='NO_DIRECTIONAL_CONTRADICTION',publication_key=digest([
-                            sorted(r['source']['identity']['pmcid'] for r in (a,b)),ga['subject_effective_canonical_id'],
+                            sorted(publication_key(r['source']['identity']) for r in (a,b)),ga['subject_effective_canonical_id'],
                             'regulation',ga['object_effective_canonical_id']]),qualification=artifacts['qualification'],
                             source_bindings=[store.bindings[k] for k in row['proposition_keys']],context_difference=None,
                             pair_review={'reviews':[]},hypotheses=[],caveats=[],
@@ -243,7 +244,7 @@ def dispatch_machine(request,comparison,records,model_call,directory):
             a,b=[lookup[k] for k in row['proposition_keys']]
             from code_engine.normalization.core_eligibility import core_graph_eligibility
             gate=core_graph_eligibility(a['prepared'])
-            decision['publication_key']=digest([sorted(str(r['source']['identity']['pmcid']) for r in (a,b)),
+            decision['publication_key']=digest([sorted(str(publication_key(r['source']['identity'])) for r in (a,b)),
                 gate['subject_effective_canonical_id'],'regulation' if gate['relation_family'] in ('positive_regulation','negative_regulation') else gate['relation_family'],gate['object_effective_canonical_id']])
             entry=authorize_entry(qualification=q,authority=build_authority_sidecar(q),endpoint_a=context_endpoint(a,q,'a'),
                 endpoint_b=context_endpoint(b,q,'b'),policy_identity=POLICY_SHA256)
@@ -295,7 +296,7 @@ def dispatch_machine(request,comparison,records,model_call,directory):
                     'subject_canonical_id':gate['subject_effective_canonical_id'],'object_canonical_id':gate['object_effective_canonical_id'],
                     'hypothesis_text':'The source-bounded directional disagreement warrants testing an unmeasured condition or alternative mechanism; neither is established here.',
                     'linked_conflict_candidate_ids':[row['pair_id']],'linked_observation_ids':row['proposition_keys'],
-                    'linked_paper_ids':[r['source']['identity']['pmcid'] for r in (a,b)],
+                    'linked_paper_ids':[publication_key(r['source']['identity']) for r in (a,b)],
                     'linked_evidence_ids':[e['review_evidence_id'] for e in evidence],
                     'tradeoffs_or_limitations':decision.get('caveats',[]),
                     'coverage_status':'unresolved_no_coverage','requires_external_validation':True}

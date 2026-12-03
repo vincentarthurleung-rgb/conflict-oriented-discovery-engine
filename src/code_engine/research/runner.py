@@ -65,10 +65,9 @@ class ResearchRunner:
         if c.get("offline"): blockers.append("OFFLINE_ONLY")
         if c.get("execution_config"):
             try:
-                import tempfile
-                with tempfile.TemporaryDirectory(prefix="code_research_readiness_") as td:
-                    load_budget(c["execution_config"], Path(td) / "budget.sqlite", case_id=req["case_id"],
-                        cli_cap=c["model_budget_usd"], offline=c["offline"])
+                from .status_projection import inspect_execution_config
+                checked=inspect_execution_config(c['execution_config'],case_id=req['case_id'],cli_cap=c['model_budget_usd'],offline=c['offline'])
+                blockers.extend(checked['blockers'])
             except Exception as error:
                 blockers.append("EXECUTION_CONFIG_INVALID:" + type(error).__name__ + ":" + str(error))
         # No socket probe and no credential values, just process configuration.
@@ -92,21 +91,25 @@ class ResearchRunner:
             package=json.loads(package_path.read_text())
             scientific["stages"]=package.get('run_manifest',{}).get('formal_dispatch_summary',{})
             if scientific["stages"]: scientific["status"]="DIAGNOSTICS_AVAILABLE"
-        active_results=0
-        snapshot_path=self.store.case/'machine_results/atlas_snapshot.json'
-        if machine and snapshot_path.exists() and not c['offline']:
-            from .machine_authority import runtime_fingerprint
-            snapshot=json.loads(snapshot_path.read_text())
-            if snapshot.get('runtime_sha256')==runtime_fingerprint():active_results=len(snapshot.get('formal_conflicts',[]))
-        return {"status": "READY_FOR_AUTHORIZED_ATTEMPT" if not blockers else "BLOCKED",
+        from .status_projection import project_status
+        projection=project_status(self.store.case,path)
+        capability_status='READY_FOR_AUTHORIZED_ATTEMPT' if not blockers else 'BLOCKED'
+        blockers=list(dict.fromkeys([*blockers,*projection['readiness']['blockers']]))
+        active_results=projection['scientific']['publication'].get('active_formal_conflicts',0) if machine and not c['offline'] else 0
+        return {"status": 'EXECUTION_ACTIVE' if projection['activity']['state']=='active' else "READY_FOR_AUTHORIZED_ATTEMPT" if not blockers else "BLOCKED",
+                'capability_status':capability_status,'resume_status':projection['readiness']['resume'],
                 "blockers": blockers, "dependencies": dependencies(), "network_probes": 0, "model_sends": 0,
+                'runtime':projection,
                 "formal_L3_L4": scientific,
                 "production_activation": active_results>0,'recorded_active_formal_conflicts':active_results}
 
     def execute(self, path, *, planning_only=False):
         req = self.request(path); controls = req["controls"]
-        with lock(self.store.case / ".execution.lock", blocking=False):
+        from .status_projection import execution_owner
+        from contextlib import ExitStack
+        with lock(self.store.case / ".execution.lock", blocking=False), ExitStack() as lifecycle:
             if (path / "sealed.json").exists(): return self.report(path)
+            lifecycle.enter_context(execution_owner(self.store.case,path))
             if (path / "cancel.request.json").exists():
                 RunStore.event(path, "control", "CANCELLED", reason="safe_boundary_stop")
                 return self.seal(path)
@@ -153,7 +156,7 @@ class ResearchRunner:
                 result = self.plan(path, client=PlannerClient(budget, transport, self.store.case / "planner_requests", cont))
                 # A swallowed planner error/unknown send cannot turn into acquisition.
                 snapshot = budget.snapshot(req["case_id"])
-                if snapshot["unknown_nusd"] or snapshot["blocked_reason"]: raise BudgetStop("UNKNOWN_SPEND_REQUIRES_RECONCILIATION")
+                if snapshot.get('blocking_unknown_nusd',snapshot["unknown_nusd"]) or snapshot["blocked_reason"]: raise BudgetStop("UNKNOWN_SPEND_REQUIRES_RECONCILIATION")
                 if planning_only or not result.get("full_run_recommended"):
                     return self.seal(path, budget=budget)
                 if not cont():
@@ -187,6 +190,7 @@ class ResearchRunner:
                     source_transport=transport if controls["offline"] else None)
                 RunStore.event(path, "modern_pipeline", "RUNNING", inputs={"plan_sha256": digest(frozen)})
                 package = execute_modern(path, req, budget, catalog, registry, transport, frozen_inputs=frozen_inputs)
+                RunStore.event(path,'modern_pipeline','COMPLETED' if package['terminal_state']=='EXHAUSTIVE_PROCESSING_COMPLETED' else 'PARTIAL_WITH_BLOCKERS',reason=package['terminal_state'])
                 atomic(path / "scientific_package.json", package)
                 for stage in package["run_manifest"]["stages"]:
                     RunStore.event(path, stage["stage"],
@@ -210,6 +214,9 @@ class ResearchRunner:
             except Exception as error:
                 import traceback
                 atomic(path / "failure.json", {"error": str(error), "traceback": traceback.format_exc()})
+                state=json.loads((path/'state.json').read_text())
+                if state.get('stages',{}).get('modern_pipeline',{}).get('status')=='RUNNING':
+                    RunStore.event(path,'modern_pipeline','BLOCKED',reason=type(error).__name__+':'+str(error))
                 RunStore.event(path, "execution", "CANCELLED" if not cont() else "BLOCKED", reason=type(error).__name__ + ":" + str(error))
                 return self.seal(path, budget=budget)
 
@@ -234,7 +241,7 @@ class ResearchRunner:
         artifacts = []
         is_exhaustive=req["controls"].get("coverage_mode")=="exhaustive"
         for p in sorted(path.rglob("*")):
-            if p.is_file() and p.suffix in (".json", ".jsonl", ".txt", ".md") and p.name not in ("report.json", "report.md", "sealed.json"):
+            if p.is_file() and p.suffix in (".json", ".jsonl", ".txt", ".md") and p.name not in ("report.json", "report.md", "sealed.json", "execution_owner.json"):
                 artifacts.append({"path": str(p.relative_to(path)), "sha256": file_hash(p),
                                   **({"utf8": p.read_bytes().decode("utf-8")} if not is_exhaustive or p.stat().st_size<=262144 else {"size_bytes":p.stat().st_size,"content_external":True})})
         from .reporting import evidence_inventory

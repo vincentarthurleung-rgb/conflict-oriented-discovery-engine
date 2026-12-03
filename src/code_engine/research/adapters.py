@@ -52,6 +52,17 @@ class ResearchCatalog(CorpusStageCatalog):
         import itertools
         # Acquisition is complete up to the independent download budget before
         # taking the deep-processing subset. Neither gate is removed.
+        ctx=getattr(self,'recovery_context',None)
+        if ctx and not ctx['offline']:
+            frozen=self.cases[request['case_id']]
+            if request['question']!=frozen['question'] or request['scope']!=frozen['scope']:raise ValueError('frozen_scientific_scope_drift')
+            self.corpus.discover(frozen,continue_work=self.continue_work)
+            from .acquisition_recovery import recover_metadata
+            from .acquisition_coordinator import recover_sources
+            recover_metadata(self.corpus,request['case_id'],ctx['case_root']/'acquisition_recovery'/'metadata',continue_work=self.continue_work)
+            recover_sources(self.corpus,ctx['ledger'],request['case_id'],ctx['case_root'],ctx['acquirer'],continue_work=self.continue_work)
+            self.corpus.download(request['case_id'],continue_work=self.continue_work)
+            return list(self.corpus.selected(request['case_id']))
         return list(itertools.islice(super().select_sources(request), self.max_deep_papers))
 
 def make_catalog(case_root, run, request, frozen, controls, *, offline, metadata_client=None, source_transport=None):
@@ -60,7 +71,7 @@ def make_catalog(case_root, run, request, frozen, controls, *, offline, metadata
     if offline and not getattr(client, "fixture", False): raise ValueError("offline_metadata_transport_required")
     if offline and not getattr(source_transport, "offline", False): raise ValueError("offline_source_transport_required")
     acquirer = ProspectiveSourceAcquirer(case_root / "sources", repository=Path(__file__).resolve().parents[3],
-                                        execute_authorized=not offline, transport=source_transport)
+                                        execute_authorized=not offline, transport=source_transport,allow_local_projection=exhaustive(controls))
     if exhaustive(controls):
         original_acquirer=acquirer
         cached_root=Path(controls["source_cache_root"]) if controls.get("source_cache_root") else None
@@ -71,13 +82,15 @@ def make_catalog(case_root, run, request, frozen, controls, *, offline, metadata
                 raise ValueError('verified_source_cache_namespace_missing_or_offline_live_mismatch')
         def exhaustive_acquire(meta):
             if not meta.get("pmcid") or not meta.get("doi"):
-                return {"status":"unavailable","reason":"Current verified OA/JATS adapter requires PMID, PMCID and DOI; publisher-only access not implemented"}
+                if offline:return {'status':'unavailable','reason':'PUBLIC_OA_OFFLINE_NO_RECORDED_PROVIDER_TRANSPORT','scientific_authorization':False}
+                from .acquisition_coordinator import acquire_expanded
+                return acquire_expanded(meta,case_root,original_acquirer)
             source_acquirer=original_acquirer
             if cached_root and (cached_root/str(meta["pmid"])/"journal/request_manifest.json").is_file():
                 # The original controller revalidates identity, correction,
                 # license, source bytes and immutable handoff before reuse.
                 source_acquirer=ProspectiveSourceAcquirer(cached_root, repository=Path(__file__).resolve().parents[3],
-                    execute_authorized=not offline, transport=source_transport)
+                    execute_authorized=not offline, transport=source_transport,allow_local_projection=True)
             result=source_acquirer(meta)
             if result.get('status')=='unavailable' and result.get('evidence_index'):
                 index=json.loads(Path(result['evidence_index']).read_text())
@@ -120,6 +133,9 @@ def make_catalog(case_root, run, request, frozen, controls, *, offline, metadata
                          acquire=capped, min_interval=0 if offline else .34, include_uncertain=exhaustive(controls))
     catalog = ResearchCatalog(corpus, {request["case_id"]: frozen}, execute_authorized=not offline,
                               continue_work=cont, max_deep_papers=controls["max_deep_papers"])
+    if exhaustive(controls):
+        recovery_acquirer=ProspectiveSourceAcquirer(cached_root,repository=Path(__file__).resolve().parents[3],execute_authorized=not offline,transport=source_transport,allow_local_projection=True) if cached_root else original_acquirer
+        catalog.recovery_context={'ledger':ledger,'case_root':case_root,'acquirer':recovery_acquirer,'offline':offline}
     return catalog, registry, ledger
 
 def frozen_scientific_inputs(run, request):
@@ -182,13 +198,10 @@ def execute_modern(run, request, budget, catalog, registry, transport, *, frozen
     # PilotCaseExecutor consumes exactly the same pinned intake schema.
     from code_engine.orchestration.pilot_model_cache import SourceModelCache
     modern.update(frozen_inputs)
-    intake = json.loads(Path(frozen_inputs['frozen_semantic_intake']['path']).read_text())['research_intent']
-    modern['scientific_scope'] = {}
-    modern['unresolved_scientific_scope'] = {}
-    for dimension, key in (('intervention','primary_entities'),('endpoint','outcome_entities'),('biological_system','context_terms')):
-        values = intake.get(key, [])
-        if len(values) == 1 and isinstance(values[0], str) and values[0].strip(): modern['scientific_scope'][dimension] = values[0]
-        else: modern['unresolved_scientific_scope'][dimension]={'state':'UNKNOWN_OR_AMBIGUOUS','intake_values':values}
+    from .task_scope import build_task_scope
+    scope=build_task_scope(json.loads(Path(frozen_inputs['frozen_semantic_intake']['path']).read_text()))
+    modern.update({k:scope[k] for k in ('scientific_scope','unresolved_scientific_scope')})
+    modern['task_scope_contract']=scope
     modern['assessment_generation'] = 'native_source_assessment_generation_v1'
     modern['preserve_extraction_assets'] = True
     if request['controls'].get('execution_profile')=='machine-reviewed-v1':

@@ -15,6 +15,12 @@ DEFAULT_REVIEW_PROMPT = "runs/20261017_code_ai_first_scientific_review_shadow_se
 # Paths are explicit, bounded, and grouped by the effective caller they affect.
 DEPENDENCIES = {
     "executor_and_product": (
+        'orchestration/pilot_quality_contract.py','orchestration/pilot_attempt_evidence.py',
+        'research/paid_io.py','research/reconciliation.py','research/budget.py','research/task_scope.py',
+        'research/official_metadata_transport.py','research/public_oa.py','research/public_source_adapter.py','research/publication_identity.py',
+        'research/acquisition_recovery.py','research/acquisition_coordinator.py','research/blind_source_projection.py',
+        'research/status_projection.py','research/adapters.py','research/exhaustive.py','research/work_queue.py',
+
         'research/machine_policy.py','research/machine_authority.py','research/machine_review.py','research/machine_pipeline.py','research/machine_publication.py','research/machine_projection.py','research/machine_operator.py','research/machine_client.py','research/machine_acceptance.py','research/machine_links.py',
         "orchestration/pilot_extraction_assets.py", "orchestration/pilot_context_assets.py", "orchestration/pilot_joint_extraction.py",
         "orchestration/pilot_assessment_generation.py", "orchestration/pilot_formal_dispatch.py", "orchestration/pilot_dependencies.py", "acquisition/pilot_corpus.py", "orchestration/pilot_runtime.py", "orchestration/pilot_case.py",

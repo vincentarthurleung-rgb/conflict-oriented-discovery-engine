@@ -2,6 +2,7 @@
 from pathlib import Path
 from .storage import digest,file_hash
 from code_engine.orchestration.pilot_budget import BudgetStop
+from code_engine.orchestration.pilot_attempt_evidence import sanitized_exception
 from code_engine.orchestration.pilot_model_cache import SourceModelCache
 from code_engine.orchestration.pilot_extraction_assets import ExtractionCapture
 from .machine_review import ReviewCapture
@@ -23,7 +24,11 @@ class MachineClient:
         parse=lambda raw:self.backend.derive_response(stage,payload,raw,request_body=body)
         with self.cache.locked(cache_key):
             self.cache.check_unbound_legacy_dispatches()
-            cached=self.cache.load(cache_key)
+            from .paid_io import recover_cache,next_action,trace_attempt,dispatch,protect_result
+            logical='acceptance:'+stage+':'+key+':'+digest(identity)
+            if hasattr(self.budget,'isolation'):self.budget.isolation.assert_logical_allowed(logical)
+            reserved_rid=recover_cache(self.cache,cache_key,self.budget,identity,logical_id=logical)
+            cached=self.cache.load(cache_key,reserved_request_id=reserved_rid)
             if cached is not None:
                 if cached['raw_request_identity']!=identity or cached['settlement']!='verified':raise ValueError('acceptance_raw_cache_binding_mismatch')
                 usage=self.backend.response_usage(stage,cached['raw_provider_response'],provider=m['provider'],model=m['model'])
@@ -35,16 +40,19 @@ class MachineClient:
                     cap.received(Path(pin['path']).read_bytes())
                 return cap.finish(cached['raw_provider_response'],parse)
             if self.backend.input_upper_bound(stage,payload)>m['max_input_tokens']:raise BudgetStop('acceptance_input_bound_exceeded')
-            for attempt in range(1,self.budget.config['max_attempts']+1):
+            while True:
+                action=next_action(self.budget,logical);attempt=action['attempt']
                 if not self.continue_work():raise BudgetStop('cancel_requested')
-                rid=self.budget.reserve(self.budget.case_id,'acceptance:'+stage+':'+key+':'+digest(identity),attempt,stage,m['max_input_tokens'],m['max_output_tokens'])
+                expected_rid,trace=trace_attempt(self.budget,self.budget.case_id,logical,attempt,stage,identity,body)
+                rid=action['request_id'] if action['action']=='reuse_reserved' else self.budget.reserve(self.budget.case_id,logical,attempt,stage,m['max_input_tokens'],m['max_output_tokens'])
+                if rid!=expected_rid:raise BudgetStop('request_evidence_ledger_identity_mismatch')
                 cap=capture(rid,attempt=attempt)
                 self.cache.intent(cache_key,self.budget.case_id,rid);self.budget.dispatch(rid)
-                try:raw=self.backend.dispatch_raw(m['provider'],body,raw_response_sink=cap.received)
+                try:raw=dispatch(self.backend,m['provider'],body,trace,cap.received)
                 except TimeoutError as error:
                     cap.failed(error)
                     if getattr(error,'safe_to_retry',False) and getattr(error,'http_status',None)==429:
-                        self.budget.record_rejected_attempt(rid,{'provider':m['provider'],'model':m['model'],'http_status':429,'reason':str(error)})
+                        self.budget.record_rejected_attempt(rid,{'provider':m['provider'],'model':m['model'],'http_status':429,'reason':sanitized_exception(error)['exception_chain'][0]['message']})
                         self.cache.rejected_attempt(cache_key)
                         if attempt<self.budget.config['max_attempts']:
                             if hasattr(self.backend,'retry_wait'):self.backend.retry_wait(error)
@@ -52,9 +60,11 @@ class MachineClient:
                     raise
                 except Exception as error:
                     cap.failed(error);raise
-                usage=self.backend.response_usage(stage,raw,provider=m['provider'],model=m['model'])
-                value={'origin_case_id':self.budget.case_id,'request_id':rid,'raw_request_identity':identity,
-                    'request_body':body,'raw_provider_response':raw,'usage':usage,'extraction_raw_pin':cap.raw_pin}
-                self.cache.capture_raw(cache_key,value);self.budget.settle(rid,usage)
-                self.cache.store(cache_key,{**value,'settlement':'verified'})
-                return cap.finish(raw,parse)
+                with protect_result(trace):
+                    usage=self.backend.response_usage(stage,raw,provider=m['provider'],model=m['model'])
+                    value={'origin_case_id':self.budget.case_id,'request_id':rid,'raw_request_identity':identity,
+                        'request_body':body,'raw_provider_response':raw,'usage':usage,'extraction_raw_pin':cap.raw_pin}
+                    self.cache.capture_raw(cache_key,value);self.budget.settle(rid,usage)
+                    self.cache.store(cache_key,{**value,'settlement':'verified'})
+                    trace.completed('verified')
+                    return cap.finish(raw,parse)

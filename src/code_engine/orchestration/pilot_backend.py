@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy,json,os,secrets,time,hashlib
 from dataclasses import asdict
 from pathlib import Path
+from code_engine.research.publication_identity import source_work_key
 import httpx
 from code_engine.discovery.ai_review_shadow import content_hash,file_hash
 from code_engine.orchestration.pilot_budget import cost_nusd
@@ -28,9 +29,10 @@ class RetryableProviderFailure(TimeoutError):
 class PilotProviderTransport:
  fixture=False
  supports_raw_response_sink=True
+ supports_attempt_evidence_sink=True
  def __init__(self,*,execute_authorized=False,post=None):
   self.authorized=execute_authorized;self.post=post
- def send(self,provider,body,*,raw_response_sink=None):
+ def send(self,provider,body,*,raw_response_sink=None,attempt_evidence_sink=None):
   if not self.authorized:raise RuntimeError('paid_model_execution_not_authorized')
   endpoints={'deepseek':('https://api.deepseek.com/v1/chat/completions','DEEPSEEK_API_KEY'),'openai':('https://api.openai.com/v1/chat/completions','OPENAI_API_KEY')}
   url,env=endpoints[provider.casefold()];key=os.environ.get(env)
@@ -39,6 +41,8 @@ class PilotProviderTransport:
    # Explicit no automatic retries; every attempt must get its own reservation.
    with httpx.Client(timeout=httpx.Timeout(connect=20,read=120,write=30,pool=20),transport=httpx.HTTPTransport(retries=0)) as client:
     response=(self.post or client.post)(url,content=canonical_json(body).encode(),headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
+    if attempt_evidence_sink is not None:
+     attempt_evidence_sink(response.status_code,dict(response.headers),response.content)
     response.raise_for_status()
     if raw_response_sink is not None:raw_response_sink(response.content)
     return response.json()
@@ -53,10 +57,12 @@ class PilotProviderTransport:
    raise
 
 class ExistingStagesBackend:
- def __init__(self,*,repository,catalog,transport,pricing,annotations=None,review_prompt=None,linkage_inputs=None,linkage_replays=None,machine_reviewed=False):
+ def __init__(self,*,repository,catalog,transport,pricing,annotations=None,review_prompt=None,linkage_inputs=None,linkage_replays=None,machine_reviewed=False,live_quality_contract=None):
   self.machine_reviewed=machine_reviewed
   if machine_reviewed and (annotations or linkage_replays):raise ValueError('machine_mode_forbids_legacy_annotation_or_Work_review_reuse')
   self.repository=Path(repository);self.catalog=catalog;self.transport=transport;self.fixture=bool(getattr(transport,'fixture',False));self.pricing=pricing;self.annotations=annotations or {};self.review_prompt=review_prompt
+  self.live_quality_contract=not self.fixture if live_quality_contract is None else bool(live_quality_contract)
+  self._quality_contracts={}
   self.bmfile=self.repository/'runs/20261012_code_pilot_bound_builder_v4_request_freeze_offline/builder_request_manifest.json';self.qmfile=self.repository/'runs/20261012_code_pilot_bound_quality_v2_request_freeze_offline/quality_request_manifest.json'
   self._documents={};self._tokens={};self._windowplans={}
   self.linkage_inputs=linkage_inputs or {};self.linkage_replays=linkage_replays or {}
@@ -81,7 +87,7 @@ class ExistingStagesBackend:
  def cache_fingerprint(self,stage):return content_hash({'implementation':file_hash(Path(__file__)),'routing':implementation_identity(),'stage':stage,'builder_contract':file_hash(self.bmfile),'quality_contract':file_hash(self.qmfile)})
  def prepare_v3_request(self,payload,*,model,max_output_tokens):
   article=payload['article'];w=payload.get('window')
-  block=extraction_block(w,article['pmcid'],article['pmid']) if w else {'block_id':article['pmcid']+':complete_source','text':'\n\n'.join(s['text'] for s in article['sections']),'section':{},'paper_metadata':{k:article[k] for k in ('pmcid','pmid')}}
+  block=extraction_block(w,article['pmcid'],article['pmid']) if w else {'block_id':source_work_key(article)+':complete_source','text':'\n\n'.join(s['text'] for s in article['sections']),'section':{},'paper_metadata':{k:article[k] for k in ('pmcid','pmid')}}
   audit=self._v3_preflight(article,block,max_output_tokens)
   prompt,route=prepare_v3_prompt(article,block,question_domain=self.question_domain)
   route.update(question_intake=self.question_routing,preflight=audit)
@@ -128,7 +134,7 @@ class ExistingStagesBackend:
    raise ResourcePause('model_context_limit_smaller_than_frozen_prompt_overhead')
   plan=grouped_plan_windows(source['article'],spec['binding']['source_sha256'],max_chars=min(16000,room),overlap_chars=min(256,max(0,min(16000,room)//8)),routing_domain=self.question_domain or 'general_biomedical')
   verify_plan_accounting(source['article'],plan)
-  self._windowplans[spec['identity']['pmcid']]=plan
+  self._windowplans[source_work_key(spec['identity'])]=plan
   bundles=[]
   for w in plan['windows']:
    document=construction_window(w,source['token'])
@@ -142,10 +148,15 @@ class ExistingStagesBackend:
  def builder_request(self,b):
   # Reuse request preparation only; there are no replay candidates here.
   m=FrozenReplayBackend.builder_request(self,b);original=json.loads(self.bmfile.read_text())
-  m['request']['model']=original['request']['model'];m['provider']=original['provider'];m['request_sha256']=content_hash(m['request']);self._documents[b['source']['identity']['pmcid']]=b
+  m['request']['model']=original['request']['model'];m['provider']=original['provider'];m['request_sha256']=content_hash(m['request']);self._documents[source_work_key(b['source']['identity'])]=b
   return m
  def quality_request(self,b,bm,br):
-  m=FrozenReplayBackend.quality_request(self,b,bm,br);original=json.loads(self.qmfile.read_text());m['request']['model']=original['request']['model'];m['request_sha256']=content_hash(m['request']);return m
+  m=FrozenReplayBackend.quality_request(self,b,bm,br);original=json.loads(self.qmfile.read_text());m['request']['model']=original['request']['model'];m['request_sha256']=content_hash(m['request'])
+  if self.live_quality_contract:
+   from code_engine.orchestration.pilot_quality_contract import render_live_quality_manifest
+   m=render_live_quality_manifest(m,original)
+   self._quality_contracts[content_hash(m['request'])]=copy.deepcopy(m)
+  return m
  def reuse(self,stage,key,payload):
   if stage!='experimental_v3_core' or key not in self.annotations:return None
   a=self.annotations[key];result={}
@@ -194,17 +205,29 @@ class ExistingStagesBackend:
    body={'model':model,'messages':[{'role':'system','content':payload['prompt']},{'role':'user','content':canonical_json({'packet':payload['packet'],'core':payload['core']})}],'response_format':{'type':'json_object'}}
   else:raise ValueError('unknown_paid_stage')
   body['max_tokens']=max_output_tokens
+  if stage=='quality_v2' and self.live_quality_contract:
+   from code_engine.orchestration.pilot_quality_contract import validate_live_quality_manifest
+   manifest=self._quality_contracts.get(content_hash(payload))
+   if manifest is None:raise ValueError('quality_live_request_not_rendered_by_current_executor')
+   validate_live_quality_manifest(manifest,json.loads(self.qmfile.read_text()),request_body=body)
   # The full provider request, including schema/prompt overhead, is bounded.
   if len(canonical_json(body).encode())>self.pricing[stage]['max_input_tokens']:raise ValueError('provider_request_context_limit; source is not silently truncated')
   return body
  def raw_request_identity(self,provider,body):
   endpoint={'deepseek':'https://api.deepseek.com/v1/chat/completions','openai':'https://api.openai.com/v1/chat/completions'}[provider.casefold()]
   return {'schema_version':'exact_provider_request_v1','provider':provider.casefold(),'endpoint':endpoint,'body_sha256':content_hash(body),'fixture':self.fixture}
- def dispatch_raw(self,provider,body,*,raw_response_sink=None):
-  if raw_response_sink is not None and getattr(self.transport,'supports_raw_response_sink',False):
-   return self.transport.send(provider,body,raw_response_sink=raw_response_sink)
-  if raw_response_sink is not None and not self.fixture:raise ValueError('live_extraction_transport_requires_raw_before_parser_capture')
-  return self.transport.send(provider,body)
+ def dispatch_raw(self,provider,body,*,raw_response_sink=None,attempt_evidence_sink=None):
+  kwargs={}
+  if raw_response_sink is not None:
+   if getattr(self.transport,'supports_raw_response_sink',False):kwargs['raw_response_sink']=raw_response_sink
+   elif not self.fixture:raise ValueError('live_extraction_transport_requires_raw_before_parser_capture')
+  if attempt_evidence_sink is not None:
+   if getattr(self.transport,'supports_attempt_evidence_sink',False):kwargs['attempt_evidence_sink']=attempt_evidence_sink
+   elif not self.fixture:raise ValueError('live_model_transport_requires_attempt_evidence_capture')
+  response=self.transport.send(provider,body,**kwargs)
+  if attempt_evidence_sink is not None and self.fixture and 'attempt_evidence_sink' not in kwargs:
+   attempt_evidence_sink(200,{'x-code-fixture-response':'true'},canonical_json(response).encode())
+  return response
  def response_usage(self,stage,raw,*,provider,model):
   usage=raw.get('usage') or {};actual_model=raw.get('model')
   accepted={model,*self.pricing[stage].get('accepted_response_models',[])}
@@ -240,7 +263,7 @@ class ExistingStagesBackend:
    except (ValueError,KeyError,TypeError) as error:
     return {'incomplete':{'provider_parse_error':type(error).__name__+':'+str(error),'raw_provider_response':raw},'records':[]}
    if stage=='experimental_v3_core':
-    ctx=TrustedDraftContextV3(run_id='source:'+payload['source_sha256'],block_id=block['block_id'],parent_block_id=None,child_block_id=None,block_text=text,source_block_hash=hashlib.sha256(text.encode()).hexdigest(),source_document_id=article['pmcid'],paper_id=article['pmcid'],pmid=str(article['pmid']),pmcid=article['pmcid'],section=window['section_title'] if window else None,fulltext_source_hash=payload['source_sha256'],source_artifact=payload['source_artifact'])
+    ctx=TrustedDraftContextV3(run_id='source:'+payload['source_sha256'],block_id=block['block_id'],parent_block_id=None,child_block_id=None,block_text=text,source_block_hash=hashlib.sha256(text.encode()).hexdigest(),source_document_id=source_work_key(article),paper_id=source_work_key(article),pmid=str(article['pmid']) if article.get('pmid') else None,pmcid=article['pmcid'],section=window['section_title'] if window else None,fulltext_source_hash=payload['source_sha256'],source_artifact=payload['source_artifact'])
     try:hydrated=hydrate_draft_response_v3(parse_draft_response(out),ctx)
     except (ValueError,KeyError,TypeError) as error:
      return {'incomplete':{'provider_parse_error':type(error).__name__+':'+str(error),'raw_provider_response':raw},'records':[]}

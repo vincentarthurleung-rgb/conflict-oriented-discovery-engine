@@ -12,8 +12,8 @@ from scripts.run_code_post_pilot_handoff_to_construction_adapter_offline import 
 from scripts import search_plan_v24_alpha318a3_correction_reference as correction
 
 class ProspectiveSourceAcquirer:
- def __init__(self,root,*,repository,execute_authorized=False,transport=None):
-  self.root=Path(root).resolve();self.repository=Path(repository).resolve();self.authorized=execute_authorized;self.transport=transport
+ def __init__(self,root,*,repository,execute_authorized=False,transport=None,allow_local_projection=False):
+  self.root=Path(root).resolve();self.repository=Path(repository).resolve();self.authorized=execute_authorized;self.transport=transport;self.allow_local_projection=allow_local_projection
  def __call__(self,metadata):
   if not self.authorized and not getattr(self.transport,'offline',False):raise RuntimeError('new_literature_acquisition_not_authorized')
   identity={k:metadata[k] for k in ('pmid','pmcid','doi')}
@@ -35,13 +35,31 @@ class ProspectiveSourceAcquirer:
   private=self.root/'derived'/str(identity['pmid']);private.mkdir(parents=True,exist_ok=True);token_path=private/'token_authority.json'
   authority=json.loads(token_path.read_text()) if token_path.exists() else adapter.issue_opaque_source_token(cfg)
   if not token_path.exists():token_path.write_text(canonical_json(authority));token_path.chmod(0o600)
-  envelope=adapter.adapt_verified_handoff(cfg,authority)
+  try:envelope=adapter.adapt_verified_handoff(cfg,authority)
+  except ValueError as error:
+   if not self.allow_local_projection or 'source identifier in model-visible' not in str(error):raise
+   from code_engine.research.blind_source_projection import recover_verified_handoff
+   return recover_verified_handoff(cfg,authority,self.root/'derived_blinded')
   normalized=Path(envelope['controller_private_provenance']['normalized_jats_reference']['artifact_path']);article={**jats_source_view(normalized,identity),'article_path':str(private/'article_text.json')}
   article_path=private/'article_text.json';raw=canonical_json(article)+'\n'
   if article_path.exists() and article_path.read_text()!=raw:raise ValueError('derived_source_drift')
   if not article_path.exists():article_path.write_text(raw)
   envelope_path=private/'construction_envelope.json';envelope_path.write_text(canonical_json(envelope))
   return {'status':'available','acquisition_execution':'offline_frozen_transport_replay' if getattr(self.transport,'offline',False) else 'authorized_live','article_path':str(article_path),'source_sha256':file_hash(article_path),'handoff':{'path':str(journal/'handoff.json'),'sha256':file_hash(journal/'handoff.json')},'construction_envelope':{'path':str(envelope_path),'sha256':file_hash(envelope_path)},'verified_identity':identity,'verification_basis':'NCBI_JATS_identity_binding','redistribution':'Source passed existing license gate; public dataset release still requires separate assessment'}
+
+ def recover_local(self,metadata):
+  """Revalidate an existing journal locally; never call its transport again."""
+  identity={k:metadata[k] for k in ('pmid','pmcid','doi')}
+  pilot=self.root/str(identity['pmid']);journal=pilot/'journal';marker='pilot_source_root_sha256'
+  if not (journal/'handoff.json').is_file():raise ValueError('SOURCE_RECOVERY_AUTHORITY_REQUIRED')
+  root_hash=adapter.root_hash(pilot,marker)
+  if (pilot/marker).read_text().strip()!=root_hash:raise ValueError('immutable_source_root_drift')
+  cfg=replace(BASELINE,repository_root=self.repository,pilot_directory=str(pilot),pilot_marker=marker,
+      pilot_root_sha256=root_hash,handoff_sha256=file_hash(journal/'handoff.json'),source_id=str(identity['pmid']),**identity)
+  token_path=self.root/'derived'/str(identity['pmid'])/'token_authority.json'
+  authority=json.loads(token_path.read_text())
+  from code_engine.research.blind_source_projection import recover_verified_handoff
+  return recover_verified_handoff(cfg,authority,self.root/'derived_blinded')
 
 class CorpusStageCatalog:
  def __init__(self,corpus,frozen_cases,*,execute_authorized=False,continue_work=lambda:True):

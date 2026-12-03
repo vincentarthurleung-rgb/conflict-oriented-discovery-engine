@@ -12,13 +12,16 @@ class SourceModelCache:
  def locked(self,key):
   with (self.root/(key+'.lock')).open('a') as lock:
    fcntl.flock(lock,fcntl.LOCK_EX);yield
- def load(self,key):
+ def load(self,key,*,reserved_request_id=None):
   p=self.root/(key+'.json')
   if p.exists():
    value=json.loads(p.read_text())
    if value.get('sha256')!=content_hash({k:v for k,v in value.items() if k!='sha256'}):raise BudgetStop('shared_model_cache_hash_drift')
    return value
-  if (self.root/(key+'.pending')).exists():raise BudgetStop('unreconciled_prior_dispatch; no duplicate cross-case billing')
+  pending=self.root/(key+'.pending')
+  if pending.exists():
+   if reserved_request_id and json.loads(pending.read_text()).get('request_id')==reserved_request_id:return None
+   raise BudgetStop('unreconciled_prior_dispatch; no duplicate cross-case billing')
  def check_unbound_legacy_dispatches(self):
   # Old keys did not bind a recoverable request body. Never guess that an
   # unknown old dispatch is different from a newly versioned exact request.

@@ -39,6 +39,17 @@ def build_parser():
             s.add_argument("--deliver", action="store_true", help="Import/assign only into an explicitly marked isolated Atlas DB; no activation")
             s.add_argument("--database-url"); s.add_argument("--owner-username")
             s.add_argument("--base-url", default="http://127.0.0.1:8765")
+    for name in ('isolate-request','reconcile-request','recover-acquisition'):
+        s=sub.add_parser(name,help='Controlled System A recovery; no scientific authority')
+        s.add_argument('--root',type=Path,default=Path('research_runs'));s.add_argument('--case-id',required=True)
+        s.add_argument('--run-id');s.add_argument('--request-id',required=name!='recover-acquisition')
+        if name=='isolate-request':
+            s.add_argument('--source-package',type=Path,required=True)
+            s.add_argument('--owner-authorization-ref',required=True)
+        if name=='reconcile-request':s.add_argument('--apply',action='store_true',help='Default read-only; apply only verified original transport evidence')
+        if name=='recover-acquisition':
+            s.add_argument('--phase',choices=('metadata','sources','all'),default='all')
+            s.add_argument('--apply',action='store_true');s.add_argument('--network',action='store_true')
     s = sub.add_parser("init-review", help="Create a NEW isolated Atlas database, migrate only that DB, create Owner")
     s.add_argument("--database-path", type=Path, required=True); s.add_argument("--owner-username", required=True)
     s.add_argument("--display-name", default="Research Owner"); s.add_argument("--password-env")
@@ -132,6 +143,45 @@ def main(argv=None):
                 from code_engine.research.machine_publication import PublicationStore
                 authority=MachineAuthority(case/('.machine_authority_offline' if args.offline else '.machine_authority'),fixture=args.offline)
                 result=PublicationStore(case/('machine_results_offline' if args.offline else 'machine_results'),authority).publish([])
+        elif args.command in ('isolate-request','reconcile-request','recover-acquisition'):
+            runner=ResearchRunner(args.root,args.case_id);path=runner.store.resolve(args.run_id)
+            request=runner.request(path);c=request['controls'];case=runner.store.case
+            if args.command=='recover-acquisition' and not args.apply:
+                from code_engine.research.status_projection import project_status
+                result={'mode':'READ_ONLY','runtime':project_status(case,path),'network_probes':0,'model_sends':0}
+            elif args.command=='reconcile-request' and not args.apply:
+                from types import SimpleNamespace
+                from code_engine.orchestration.pilot_budget import ModelBudget
+                from code_engine.research.reconciliation import reconcile_request
+                cfg=json.loads(Path(c['execution_config']).read_text())
+                budget=SimpleNamespace(path=case/('costs-offline.sqlite' if c['offline'] else 'costs.sqlite'),
+                    case_id=args.case_id,fingerprint=ModelBudget.pricing_fingerprint(cfg),models=cfg['models'])
+                result=reconcile_request(budget,args.request_id,evidence_root=case/'attempt_evidence',apply=False)
+            else:
+                from code_engine.research.budget import load_budget
+                budget=load_budget(c.get('execution_config'),case/('costs-offline.sqlite' if c['offline'] else 'costs.sqlite'),
+                    case_id=args.case_id,cli_cap=c['model_budget_usd'],offline=c['offline'])
+                with lock(case/'.execution.lock',blocking=False):
+                    if args.command=='isolate-request':
+                        row=next(r for r in budget.snapshot(args.case_id)['requests'] if r['request_id']==args.request_id)
+                        pending=case/'shared_model_cache'/('raw_v1_'+row['logical_id'].rsplit(':',1)[-1]+'.pending')
+                        result=budget.isolation.issue(args.request_id,pending_path=pending,sealed_run=path,
+                            source_package=args.source_package,owner_authorization_ref=args.owner_authorization_ref)
+                    elif args.command=='reconcile-request':
+                        from code_engine.research.reconciliation import reconcile_request
+                        result=reconcile_request(budget,args.request_id,evidence_root=case/'attempt_evidence',apply=args.apply)
+                    else:
+                        if not args.network or c['offline'] or not c['network']:raise ValueError('authorized_live_acquisition_network_required')
+                        from code_engine.research.adapters import make_catalog
+                        from code_engine.research.acquisition_recovery import recover_metadata
+                        from code_engine.research.acquisition_coordinator import recover_sources
+                        frozen=json.loads((path/'acquisition_plan.json').read_text())
+                        catalog,_,ledger=make_catalog(case,path,request,frozen,c,offline=False)
+                        context=catalog.recovery_context;result={'model_sends':0,'phase':args.phase}
+                        if args.phase in ('metadata','all'):
+                            result['metadata']=recover_metadata(catalog.corpus,args.case_id,case/'acquisition_recovery'/'metadata')
+                        if args.phase in ('sources','all'):
+                            result['sources']=recover_sources(catalog.corpus,ledger,args.case_id,case,context['acquirer'])
         elif args.command == "configure":
             from code_engine.research.storage import ident
             from code_engine.orchestration.pilot_budget import money_nusd
@@ -210,12 +260,10 @@ def main(argv=None):
             else:
                 path = runner.store.resolve(args.run_id)
                 if args.command == "status":
-                    result = {"case_id": args.case_id, "run_id": path.name, **json.loads((path / "state.json").read_text()),
-                              "cancel_requested": (path / "cancel.request.json").exists()}
-                    from code_engine.research.storage import local_accounting
-                    result["accounting"] = local_accounting(runner.store.case)
-                    progress=path/'exhaustive_progress.json'
-                    if progress.exists():result['exhaustive_progress']=json.loads(progress.read_text())
+                    from code_engine.research.status_projection import project_status
+                    result=project_status(runner.store.case,path)
+                    result['status']=result['effective_status']
+                    result['cancel_requested']=(path/'cancel.request.json').exists()
                 elif args.command == "logs":
                     rows = (path / "events.jsonl").read_text().splitlines() if (path / "events.jsonl").exists() else []
                     result = {"run_id": path.name, "events": [json.loads(x) for x in rows[-max(0, args.tail):]] if args.tail else []}
@@ -226,7 +274,8 @@ def main(argv=None):
                     path, report = runner.resume(path)
                     result = {"run_id": path.name, "status": report["status"], "run_directory": str(path)}
                 elif args.command == "report":
-                    result = runner.report(path)
+                    from code_engine.research.status_projection import project_status
+                    result = {**runner.report(path),'runtime_projection':project_status(runner.store.case,path)}
                     if args.output:
                         args.output.parent.mkdir(parents=True, exist_ok=True)
                         with args.output.open("x") as f: f.write(json.dumps(result, ensure_ascii=False, indent=2))

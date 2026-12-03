@@ -82,7 +82,7 @@ class ModelBudget:
             reason=db.execute("SELECT value FROM metadata WHERE key='blocked'").fetchone()[0]
             if reason:raise BudgetStop(reason)
             if db.execute('SELECT 1 FROM requests WHERE request_id=?',(rid,)).fetchone():raise BudgetStop('request_already_reserved_or_dispatched')
-            prior=db.execute('SELECT count(*) FROM requests WHERE case_id=? AND logical_id=?',(case_id,logical_id)).fetchone()[0]
+            prior=self._prior_attempt_count(db,case_id,logical_id)
             if attempt!=prior+1:raise BudgetStop('retry_sequence')
             total=db.execute('SELECT coalesce(sum(coalesce(charged,reserved)),0) FROM requests').fetchone()[0]
             local=db.execute('SELECT coalesce(sum(coalesce(charged,reserved)),0) FROM requests WHERE case_id=?',(case_id,)).fetchone()[0]
@@ -93,6 +93,9 @@ class ModelBudget:
             if total+amount>total_cap:raise BudgetStop('overall_financial_cap')
             db.execute('INSERT INTO requests VALUES(?,?,?,?,?,?,NULL,?,NULL,NULL)',(rid,case_id,logical_id,attempt,model_key,amount,'RESERVED'))
         return rid
+
+    def _prior_attempt_count(self,db,case_id,logical_id):
+        return db.execute('SELECT count(*) FROM requests WHERE case_id=? AND logical_id=?',(case_id,logical_id)).fetchone()[0]
 
     def dispatch(self,rid):
         with self.tx() as db:

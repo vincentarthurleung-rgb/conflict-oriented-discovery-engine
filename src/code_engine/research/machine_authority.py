@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from .publication_identity import publication_key
 import hashlib
 import hmac
 import json
@@ -24,11 +25,13 @@ def runtime_inputs():
         'projection_and_semantics','review_shadow_alignment_context','extraction_asset_lifecycle')
         for p in DEPENDENCIES[group] if not p.startswith(('system_b/','discovery/ai_review_shadow'))]
     paths=[*Path(__file__).parent.glob('machine*.py'),
-        *[Path(__file__).parent/name for name in ('exhaustive.py','record_store.py','work_queue.py')],
+        *[Path(__file__).parent/name for name in ('exhaustive.py','record_store.py','work_queue.py','task_scope.py','official_metadata_transport.py','public_oa.py','public_source_adapter.py','publication_identity.py','blind_source_projection.py','acquisition_coordinator.py','paid_io.py','reconciliation.py')],
         *[root/'src/code_engine/orchestration'/name for name in ('pilot_case.py','pilot_assessment_generation.py','pilot_comparison.py')],
         *[root/'src/code_engine'/p for p in scientific_dependencies],
         *[root/'src/code_engine'/p for p in ('orchestration/pilot_formal_dispatch.py',
             'orchestration/pilot_context_assets.py','orchestration/pilot_native_representation.py',
+            'orchestration/pilot_backend.py','orchestration/pilot_quality_contract.py','orchestration/pilot_attempt_evidence.py',
+            'fulltext/source_windows.py','acquisition/pilot_source_adapter.py',
             'hypothesis/reasoning.py')],
         *[root/'src/code_engine/normalization'/name for name in ('core_eligibility.py','experimental_admission.py',
             'intervention_semantics.py','resolver.py','hub.py','adjudicator.py','providers/local_cache.py')],
@@ -83,7 +86,7 @@ class MachineAuthority:
                 {"path": str(Path(record["core"]).resolve()), "sha256": file_hash(record["core"])},
                 {"path": str(Path(record["packet"]).resolve()), "sha256": file_hash(record["packet"])}]
         value = {**binding, "source_sha256": pins[0]["sha256"], "pins": pins,
-            'publication_identity':record['source']['identity']['pmcid']}
+            'publication_identity':publication_key(record['source']['identity'])}
         old = self.bindings.get(binding["observation_id"])
         if old and {k:v for k,v in old.items() if k!='pins'} != {k:v for k,v in value.items() if k!='pins'}:
             if (not reviewed_parent or not self.verify(reviewed_parent,kind='core',binding=old)
@@ -116,8 +119,8 @@ class MachineAuthority:
     def observe_source(self,source):
         """A new source version invalidates history even if extraction is empty."""
         path=Path(source.get('origin_article_path') or source['article_path'])
-        expected=source['binding']['source_sha256'];pmcid=source['identity']['pmcid']
-        if file_hash(path)!=expected or json.loads(path.read_text())['pmcid']!=pmcid:
+        expected=source['binding']['source_sha256'];pmcid=publication_key(source['identity'])
+        if file_hash(path)!=expected or publication_key(json.loads(path.read_text()))!=pmcid:
             raise ValueError('machine_source_frontier_binding_mismatch')
         with lock(self.root/'.sources.lock'):
             target=self.root/'source_frontier.json'

@@ -12,6 +12,13 @@ class WorkQueue:
         with self.tx() as db:
             db.execute('CREATE TABLE IF NOT EXISTS work(kind TEXT, identity TEXT, payload TEXT, state TEXT, result TEXT, reason TEXT, PRIMARY KEY(kind,identity))')
             db.execute('CREATE INDEX IF NOT EXISTS work_state ON work(kind,state,identity)')
+            db.execute('CREATE TABLE IF NOT EXISTS work_priority(kind TEXT,identity TEXT,priority INTEGER,evidence TEXT,PRIMARY KEY(kind,identity))')
+
+    def prioritize(self,kind,key,assessment):
+        if type(assessment.get('priority')) is not int or assessment.get('queue_action')!='retain':raise ValueError('non_excluding_priority_required')
+        with self.tx() as db:
+            db.execute('INSERT INTO work_priority VALUES(?,?,?,?) ON CONFLICT(kind,identity) DO UPDATE SET priority=excluded.priority,evidence=excluded.evidence',
+                       (kind,key,assessment['priority'],canonical(assessment)))
 
     @contextmanager
     def tx(self):
@@ -40,7 +47,7 @@ class WorkQueue:
 
     def claim(self, kind, size):
         with self.tx() as db:
-            rows = [dict(r) for r in db.execute("SELECT * FROM work WHERE kind=? AND state='PENDING' ORDER BY identity LIMIT ?", (kind,size))]
+            rows = [dict(r) for r in db.execute("SELECT w.* FROM work w LEFT JOIN work_priority p ON p.kind=w.kind AND p.identity=w.identity WHERE w.kind=? AND w.state='PENDING' ORDER BY coalesce(p.priority,20),w.identity LIMIT ?", (kind,size))]
             for row in rows:
                 if digest(json.loads(row['payload'])) != row['identity']: raise ValueError('work_payload_hash_drift')
                 db.execute("UPDATE work SET state='LEASED' WHERE kind=? AND identity=?", (kind,row['identity']))

@@ -59,6 +59,9 @@ def jats_source_view(path,identity):
  return {'title':title,'abstract':'','sections':regions,**identity,'article_type_raw':root.get('article-type'),'source_format':'complete_jats_region_view_v1','original_xml_path':str(path.resolve()),'original_xml_sha256':xmlsha,'normalization':NORMALIZATION,'source_dispositions':dispositions,'scientific_authorization':False}
 
 def plan_windows(article,source_sha256,*,max_chars=16000,overlap_chars=256):
+ if article.get('blinding_character_map'):
+  from code_engine.research.blind_source_projection import verify_projection
+  verify_projection(article)
  if not 1<=max_chars<=60000 or not 0<=overlap_chars<max_chars:raise ValueError('invalid_window_bounds')
  sections=list(article['sections'])
  if article.get('abstract'):sections=[{'section_id':'abstract','section_title':'Abstract','text':article['abstract'],'abstract_region':True},*sections]
@@ -191,6 +194,7 @@ def mapped_evidence_segments(window,span,*,block=None):
  A source span may include controller separators/role labels. Retain its parent
  identity and exact block coordinates; emit only actual source intersections.
  """
+ if '█' in span.get('text',''):raise ValueError('masked_identity_span_is_not_verbatim_scientific_evidence')
  if not window.get('fragments'):
   return [mapped_evidence(window,span,source_prefix_chars=(block or {}).get('source_prefix_chars',0))]
  block=block or extraction_block(window,'','')

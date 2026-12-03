@@ -115,7 +115,7 @@ class PilotCorpus:
      self.seen.register_exposure(identity,work);self.wait();artifact=self.acquire(meta)
      if artifact.get('status')!='available':
       d.execute('UPDATE papers SET status=?,artifact=?,error=? WHERE paper_key=?',(artifact.get('status','unavailable'),canonical_json(artifact),artifact.get('reason','access_not_established'),key));continue
-     self.seen.check_source(identity,binding={**artifact,'verified_identity':identity,'verification_basis':'NCBI_JATS_identity_binding'},case_id=work)
+     self.seen.check_source(identity,binding={**artifact,'verified_identity':identity,'verification_basis':artifact.get('verification_basis','NCBI_JATS_identity_binding')},case_id=work)
      d.execute("UPDATE papers SET status='available',artifact=?,error=NULL WHERE paper_key=?",(canonical_json(artifact),key))
     except Exception as e:d.execute("UPDATE papers SET status='failed',error=? WHERE paper_key=?",(type(e).__name__+':'+str(e),key))
   return self.coverage(cid)
@@ -132,4 +132,4 @@ class PilotCorpus:
  def selected(self,cid):
   with self.tx() as d:rows=[dict(x) for x in d.execute("SELECT p.*,m.query_ids,m.decision,m.reason FROM papers p JOIN membership m USING(paper_key) WHERE m.case_id=? AND (m.decision='eligible' OR (? AND m.decision='uncertain')) AND p.status='available' ORDER BY p.paper_key",(cid,self.include_uncertain))]
   for r in rows:
-   a=json.loads(r['artifact']);meta=json.loads(r['metadata']);yield {'retrieval_eligibility':r['decision'],'retrieval_reason':r['reason'],'query_ids':json.loads(r['query_ids']),'identity':{k:meta[k] for k in ('pmid','pmcid','doi')},'binding':{**a,'verified_identity':{k:meta[k] for k in ('pmid','pmcid','doi')},'verification_basis':'NCBI_JATS_identity_binding'},'article_path':a['article_path'],'handoff':a.get('handoff'),'exposure_work_id':'paper:'+str(meta.get('pmid') or meta.get('pmcid'))}
+   a=json.loads(r['artifact']);meta=json.loads(r['metadata']);meta={**meta,**a.get('verified_identity',{})};yield {'retrieval_eligibility':r['decision'],'retrieval_reason':r['reason'],'query_ids':json.loads(r['query_ids']),'identity':{k:meta[k] for k in ('pmid','pmcid','doi')},'binding':{**a,'verified_identity':{k:meta[k] for k in ('pmid','pmcid','doi')},'verification_basis':a.get('verification_basis','NCBI_JATS_identity_binding')},'article_path':a['article_path'],'handoff':a.get('handoff'),'exposure_work_id':'paper:'+str(meta.get('pmid') or meta.get('pmcid'))}

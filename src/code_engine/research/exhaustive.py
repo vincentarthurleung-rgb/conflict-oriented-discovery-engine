@@ -6,6 +6,7 @@ No stage accepts a queue status as scientific authority.
 from contextlib import nullcontext
 from itertools import combinations, islice
 from pathlib import Path
+from .publication_identity import publication_key
 import json
 import time
 
@@ -87,7 +88,13 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
     queue=WorkQueue(work/'queue.sqlite'); queue.recover()
     RunStore.event(run,'exhaustive_acquisition','RUNNING',reason='Autonomous frozen queries; no reference identifiers used as retrieval input')
     sources=list(catalog.select_sources({'case_id':cid,'question':request['query'],'scope':{'review_scope':'DEVELOPMENT_RESEARCH_RUN'}}))
-    for source in sources: queue.put('paper',source)
+    from .task_scope import build_task_scope,metadata_priority
+    scope=build_task_scope(json.loads(Path(frozen_inputs['frozen_semantic_intake']['path']).read_text()))
+    atomic(run/'task_scope_roles.json',scope)
+    metadata_by_pmid={str(json.loads(p['metadata']).get('pmid')):json.loads(p['metadata']) for p in catalog.corpus.coverage(cid)['papers']}
+    for source in sources:
+        key=queue.put('paper',source)
+        queue.prioritize('paper',key,metadata_priority(metadata_by_pmid.get(str(source['identity'].get('pmid')),{}),scope))
     acquired=catalog.corpus.coverage(cid)
     RunStore.event(run,'exhaustive_acquisition','COMPLETED' if not acquired['partial'] else 'PARTIAL_WITH_BLOCKERS',
         reason='Search pagination and candidate acquisition dispositions',
@@ -102,12 +109,9 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
         'evidence_mode':'development_research_run','model_stages':{s:s for s in pricing},'max_pairs':None,
         'assessment_generation':'native_source_assessment_generation_v1','preserve_extraction_assets':True,
         **frozen_inputs,'exhaustive_queue_path':str(queue.path)}
-    intake=json.loads(Path(frozen_inputs['frozen_semantic_intake']['path']).read_text())['research_intent']
-    base['scientific_scope']={};base['unresolved_scientific_scope']={}
-    for dimension,key in (('intervention','primary_entities'),('endpoint','outcome_entities'),('biological_system','context_terms')):
-        values=intake.get(key,[])
-        if len(values)==1 and isinstance(values[0],str) and values[0].strip():base['scientific_scope'][dimension]=values[0]
-        else:base['unresolved_scientific_scope'][dimension]={'state':'UNKNOWN_OR_AMBIGUOUS','intake_values':values}
+    base.update({k:scope[k] for k in ('scientific_scope','unresolved_scientific_scope')})
+    base['task_scope_contract']=scope
+    if not controls['offline']:base['recovery_contract']='targeted_pipeline_recovery_v1'
     if machine:base['execution_profile']='machine-reviewed-v1'
     def perform(specs, job_root, additions):
         backend=ExistingStagesBackend(repository=Path(__file__).resolve().parents[3],catalog=BatchCatalog(catalog,specs),
@@ -116,7 +120,7 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
             model_cache=SourceModelCache(case/'shared_model_cache')).run({**base,**additions,'resume_partial':True})
     def check_stop(package):
         snap=budget.snapshot(cid)
-        if snap['unknown_nusd'] or snap['blocked_reason']:raise BudgetStop('UNKNOWN_SPEND_REQUIRES_RECONCILIATION')
+        if snap.get('blocking_unknown_nusd',snap['unknown_nusd']) or snap['blocked_reason']:raise BudgetStop('UNKNOWN_SPEND_REQUIRES_RECONCILIATION')
         if not cont():raise ResourcePause('cancel_requested')
         if package['terminal_state'] in ('BUDGET_STOP','PARTIAL_RESOURCE_STOP') and not package['run_manifest'].get('retained_record_manifest'):
             raise BudgetStop(package['reason'])
@@ -136,6 +140,11 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
                 for row in batch:
                     if not cont():raise ResourcePause('cancel_requested')
                     source=json.loads(row['payload']);dest=work/'papers'/row['identity']
+                    if hasattr(budget,'isolation'):
+                        from .reconciliation import QuarantinedWork
+                        try:budget.isolation.assert_source_allowed(source['identity'])
+                        except QuarantinedWork as error:
+                            queue.settle('paper',row['identity'],'PENDING_REVIEW',reason=str(error));progress();continue
                     package=perform([source],dest,{'exhaustive_phase':'records'})
                     pin=_pin_package(package,dest/'package.json'); check_stop(package)
                     m=package['run_manifest'];windows=m.get('fulltext_coverage',{})
@@ -185,13 +194,14 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
                 payloads=[json.loads(row['payload']) for row in rows]; retained={}
                 for payload in payloads:
                     for entry in (payload['left'],payload['right']):
+                        if hasattr(budget,'isolation'):budget.isolation.assert_source_allowed(entry['source_identity'])
                         if entry['key'] in retained:continue
                         matches=[r for r in load_records(entry['record_manifest']) if json.loads(r['core'].read_text())['ExperimentalObservationV3']['observation_id']==entry['key']]
                         if len(matches)!=1:raise ValueError('exhaustive_observation_identity_collision')
                         retained[entry['key']]=matches[0]
                 key=digest([r['identity'] for r in rows]);dest=work/'pairs'/key;dest.mkdir(parents=True,exist_ok=True)
                 pin=export_records(list(retained.values()),dest)
-                specs={r['source']['identity']['pmcid']:r['source'] for r in retained.values()}
+                specs={publication_key(r['source']['identity']):r['source'] for r in retained.values()}
                 keys=[[p['left']['key'],p['right']['key']] for p in payloads]
                 package=perform(list(specs.values()),dest,{'exhaustive_phase':'pairs','retained_record_manifest':pin,'comparison_pair_keys':keys})
                 package_pin=_pin_package(package,dest/'package.json');check_stop(package)
@@ -203,9 +213,11 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
             stopped=str(error)
         publication=publisher.publish([]) if publisher else None
     coverage=catalog.corpus.coverage(cid)
+    from .acquisition_coordinator import source_support_inventory
+    support_inventory=source_support_inventory(coverage)
     summary=queue.snapshot(); paper=summary.get('paper',{});pairs=summary.get('pair',{})
-    incomplete=any(count for states in summary.values() for state,count in states.items() if state in ('PENDING','LEASED','FAILED'))
-    status='EXHAUSTIVE_PAUSED' if stopped else 'EXHAUSTIVE_PARTIAL_WITH_FAILURES' if incomplete or coverage['partial'] else 'EXHAUSTIVE_PROCESSING_COMPLETED'
+    incomplete=any(count for states in summary.values() for state,count in states.items() if state in ('PENDING','LEASED','FAILED','PENDING_REVIEW'))
+    status='EXHAUSTIVE_PAUSED' if stopped else 'EXHAUSTIVE_PARTIAL_WITH_FAILURES' if incomplete or coverage['partial'] or support_inventory['unsupported_or_unconfigured_papers'] else 'EXHAUSTIVE_PROCESSING_COMPLETED'
     totals={'experimental_records':0,'formal_admitted_records':0,'pending_review_records':0,'fulltext_excluded':0,'L4_decisions':0,'decision_outcomes':{},'applicability_pending_records':0}
     timings={}
     dose_time={'records':0,'dose_literal_supported':0,'time_literal_supported':0,'dose_missing_or_unverified':0,'time_missing_or_unverified':0,'endpoints':{},'assays':{}}
@@ -254,12 +266,14 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
         overlap={'reference_ids_sha256':file_hash(ids),'reference_candidates':len(ref),'autonomous_candidates':len(own),
             'overlap':len(own&ref),'reference_not_retrieved':sorted(ref-own),'autonomous_additions':sorted(own-ref),
             'reference_is_not_relevance_gold':True,'used_as_search_seed':False}
-    manifest={'stage_contract_version':'exhaustive_research_v1','stages':[],
+    manifest={'stage_contract_version':'exhaustive_research_v2_recovery' if not controls['offline'] else 'exhaustive_research_v1','stages':[],
+        'recovery_contract':base.get('recovery_contract'),'task_scope':scope,
+        'source_support_inventory':support_inventory,
         'literature_coverage':{k:v for k,v in coverage.items() if k!='papers'},'queue':summary,
         'counts':{'retrieved_candidates':coverage['retrieved_metadata_rows'],'deduplicated':coverage['unique_case_papers'],
             'duplicates':coverage['duplicate_metadata_rows'],'download_success':statuses.get('available',0),
             'access_statuses':statuses,'processing_completed':paper.get('DONE',0),
-            'processing_failed':paper.get('FAILED',0),'processing_pending':paper.get('PENDING',0)+paper.get('LEASED',0),
+            'processing_failed':paper.get('FAILED',0),'processing_pending':paper.get('PENDING',0)+paper.get('LEASED',0)+paper.get('PENDING_REVIEW',0),'processing_quarantined_or_review':paper.get('PENDING_REVIEW',0),
             'comparison_candidates':sum(pairs.values()),'comparison_qualification_pending':len(blocked_comparison_records) if not stopped else None,'comparisons_completed':pairs.get('DONE',0),**totals,
             'published_conflicts':len(publication['formal_conflicts']) if publication else 0},
         'machine_publication_summary':publication,'work_directory':str(work),'dose_time_quality':dose_time,'stage_wall_seconds':timings,'reference_comparison':overlap,'comparison_qualification_pending':blocked_comparison_records,
@@ -270,7 +284,7 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
     progress()
     atomic(run/'exhaustive_summary.json',manifest)
     for name,states in (('exhaustive_paper_processing',paper),('exhaustive_pair_processing',pairs)):
-        remaining=sum(n for state,n in states.items() if state in ('PENDING','LEASED','FAILED'))
+        remaining=sum(n for state,n in states.items() if state in ('PENDING','LEASED','FAILED','PENDING_REVIEW'))
         RunStore.event(run,name,'COMPLETED' if not remaining and not stopped else 'PARTIAL_WITH_BLOCKERS',
             reason='Execution dispositions; scientific admission and publication separately reported',inputs=states)
     return {'terminal_state':status,'reason':stopped or 'Inspect exhaustive queue, actual admission and publication counts separately',

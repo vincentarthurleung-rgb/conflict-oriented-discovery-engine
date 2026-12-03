@@ -1,6 +1,7 @@
 """One case, one append-only stage chain, existing scientific engines only."""
 from __future__ import annotations
 from pathlib import Path
+from code_engine.research.publication_identity import source_work_key,publication_key
 import fcntl,hashlib,itertools,json,os,unicodedata,time
 from contextlib import nullcontext
 from code_engine.acquisition.pilot_corpus import ResourcePause
@@ -12,6 +13,7 @@ from code_engine.discovery.ai_review_shadow import content_hash,file_hash,load_b
 from code_engine.discovery.pilot_acceptance import export_review_package
 from code_engine.orchestration.pilot_delivery import make_case_package,case_queue_row,case_review_rows,STAGES,STAGES_V5,STAGES_V7
 from code_engine.orchestration.pilot_budget import ModelBudget,BudgetStop,cost_nusd
+from code_engine.orchestration.pilot_attempt_evidence import sanitized_exception
 from code_engine.corpus.historical_seen import SeenBlocked
 from code_engine.construction.handoff_adapter import validate_construction_document,NORMALIZATION,construction
 from code_engine.construction.builder_quality_bridge import project_quality_accepted_builder_claims
@@ -126,7 +128,7 @@ class PilotCaseExecutor:
         dest.mkdir();manifest={'case_id':cid,'question':request['question'],'scope':request.get('scope',{}),'evidence_mode':request['evidence_mode'],
                               'input_sha256':fingerprint,'historical_root':self.seen.root,'stages':[],
                               'sources':[],'has_deterministic_model_stubs':self.backend.fixture,'effective_dependencies_sha256':dependencies['sha256'],
-                              'terminal_state':None,'terminal_reason':None,'stage_contract_version':'case_stages_v8' if request.get('exhaustive_phase') and machine else 'case_stages_v7' if machine else 'case_stages_v6' if stages==STAGES else 'case_stages_v5','effective_inclusion_inputs_sha256':inclusion_inputs,'effective_comparison_inputs_sha256':comparison_inputs,'effective_semantic_grounding_inputs_sha256':semantic_inputs,'native_representation_inputs_sha256':native_inputs,'derived_execution_dependencies_sha256':derived_dependencies,'scientific_question_identity':question_identity(request),'continuation_of_package_sha256':request.get('continuation_of_package_sha256')}
+                              'terminal_state':None,'terminal_reason':None,'stage_contract_version':'case_stages_v9_recovery' if request.get('recovery_contract') else 'case_stages_v8' if request.get('exhaustive_phase') and machine else 'case_stages_v7' if machine else 'case_stages_v6' if stages==STAGES else 'case_stages_v5','effective_inclusion_inputs_sha256':inclusion_inputs,'effective_comparison_inputs_sha256':comparison_inputs,'effective_semantic_grounding_inputs_sha256':semantic_inputs,'native_representation_inputs_sha256':native_inputs,'derived_execution_dependencies_sha256':derived_dependencies,'scientific_question_identity':question_identity(request),'continuation_of_package_sha256':request.get('continuation_of_package_sha256')}
         durable(dest/'manifest.progress.json',canonical_json(manifest)+'\n')
         artifacts=[];pairs=[];comparison=None;tip=fingerprint;active=None;active_window=None;source_plans={};window_states={};all_records=[];sources=[];inclusion=InclusionLedger(request);paper_decisions={};asset_captures=[];context_assets=[];joint_candidates=[];claims=[]
         def save(name,value):
@@ -163,13 +165,14 @@ class PilotCaseExecutor:
             durable(dest/'manifest.progress.json',canonical_json(manifest)+'\n')
         def window_failure(stage,b,error):
             if not request.get('exhaustive_phase') or not b.get('window'):raise error
-            if any(r['state'] in ('DISPATCHED','UNVERIFIABLE_SPEND') for r in self.budget.snapshot(cid)['requests']):
-                raise BudgetStop('UNKNOWN_SPEND_REQUIRES_RECONCILIATION') from error
-            pmc=b['source']['identity']['pmcid'];wid=b['window']['window_id']
-            reason=type(error).__name__+':'+str(error)
+            pmc=source_work_key(b['source']['identity']);wid=b['window']['window_id']
+            reason=type(error).__name__+':'+sanitized_exception(error)['exception_chain'][0]['message']
             window_states[pmc][wid][stage]={'status':'failed_validation','reason':reason}
-            save(pmc+'_'+wid+'_'+stage+'_failure.json',{'source':b['source']['identity'],'window_id':wid,'stage':stage,'reason':reason,'scientific_authorization':False})
+            save(pmc+'_'+wid+'_'+stage+'_failure.json',{'source':b['source']['identity'],'window_id':wid,'stage':stage,'reason':reason,'scientific_authorization':False,**sanitized_exception(error)})
             window_progress()
+            snap=self.budget.snapshot(cid)
+            if snap.get('blocking_unknown_nusd',sum(r['reserved'] for r in snap['requests'] if r['state'] in ('DISPATCHED','UNVERIFIABLE_SPEND'))):
+                raise BudgetStop('UNKNOWN_SPEND_REQUIRES_RECONCILIATION') from error
         save('effective_dependencies.json',dependencies)
         def capture_assets(stage,key,payload,body,identity,rid,*,reused=False,attempt_sequence=1):
             if stage=='machine_scientific_review':
@@ -193,7 +196,11 @@ class PilotCaseExecutor:
             cache_key='raw_v1_'+content_hash(identity)
             with self.model_cache.locked(cache_key):
                 self.model_cache.check_unbound_legacy_dispatches()
-                cached=self.model_cache.load(cache_key)
+                from code_engine.research.paid_io import recover_cache,next_action,trace_attempt,dispatch,protect_result
+                logical=stage+':'+key+(':'+content_hash(identity) if machine else '')
+                if hasattr(self.budget,'isolation'):self.budget.isolation.assert_logical_allowed(logical)
+                reserved_rid=recover_cache(self.model_cache,cache_key,self.budget,identity,logical_id=logical)
+                cached=self.model_cache.load(cache_key,reserved_request_id=reserved_rid)
                 if cached is not None:
                     if cached.get('raw_request_identity')!=identity or cached.get('settlement')!='verified':raise CaseIntegrity('raw_provider_cache_binding_mismatch')
                     current_usage=self.backend.response_usage(stage,cached['raw_provider_response'],provider=m['provider'],model=m['model'])
@@ -207,18 +214,20 @@ class PilotCaseExecutor:
                     return derive_assets(capture,stage,payload,body,cached['raw_provider_response'])
                 bound=self.backend.input_upper_bound(stage,payload)
                 if bound>m['max_input_tokens']:raise BudgetStop('input_token_upper_bound_limit')
-                for attempt in range(1,self.budget.config['max_attempts']+1):
+                while True:
+                    action=next_action(self.budget,logical);attempt=action['attempt']
                     if hasattr(self.backend,'continue_work') and not self.backend.continue_work():raise ResourcePause('processing_resource_pause')
-                    logical=stage+':'+key+(':'+content_hash(identity) if machine else '')
-                    rid=self.budget.reserve(cid,logical,attempt,request['model_stages'][stage],m['max_input_tokens'],m['max_output_tokens'])
+                    expected_rid,trace=trace_attempt(self.budget,cid,logical,attempt,stage,identity,body)
+                    rid=action['request_id'] if action['action']=='reuse_reserved' else self.budget.reserve(cid,logical,attempt,request['model_stages'][stage],m['max_input_tokens'],m['max_output_tokens'])
+                    if rid!=expected_rid:raise CaseIntegrity('request_evidence_ledger_identity_mismatch')
                     capture=capture_assets(stage,key,payload,body,identity,rid,attempt_sequence=attempt)
                     self.model_cache.intent(cache_key,cid,rid);self.budget.dispatch(rid)
                     try:
-                        raw=self.backend.dispatch_raw(m['provider'],body,raw_response_sink=capture.received) if capture is not None else self.backend.dispatch_raw(m['provider'],body)
+                        raw=dispatch(self.backend,m['provider'],body,trace,capture.received if capture is not None else None)
                     except TimeoutError as error:
                         if capture is not None:capture.failed(error)
                         if not getattr(error,'safe_to_retry',False) or getattr(error,'http_status',None)!=429:raise ModelFailure('unknown_paid_dispatch_requires_reconciliation; no automatic resend') from error
-                        rejection={'provider':m['provider'],'model':m['model'],'http_status':error.http_status,'reason':str(error),'raw_request_identity':identity}
+                        rejection={'provider':m['provider'],'model':m['model'],'http_status':error.http_status,'reason':sanitized_exception(error)['exception_chain'][0]['message'],'raw_request_identity':identity}
                         self.budget.record_rejected_attempt(rid,rejection)
                         save(stage+'_'+key+'_rejected_attempt_'+str(attempt)+'.json',{'request_id':rid,**rejection,'full_cost_reservation_retained':True})
                         self.model_cache.rejected_attempt(cache_key)
@@ -227,18 +236,21 @@ class PilotCaseExecutor:
                         continue
                     except Exception as error:
                         if capture is not None:capture.failed(error)
-                        raise ModelFailure(stage+':'+str(error)) from error
-                    usage=self.backend.response_usage(stage,raw,provider=m['provider'],model=m['model'])
-                    captured={'origin_case_id':cid,'request_id':rid,'raw_request_identity':identity,'request_body':body,'raw_provider_response':raw,'usage':usage}
-                    if capture is not None and capture.original_bytes:captured['extraction_raw_pin']=capture.raw_pin
-                    self.model_cache.capture_raw(cache_key,captured)
-                    self.budget.settle(rid,usage)
-                    self.model_cache.store(cache_key,{**captured,'settlement':'verified'})
-                    response=derive_assets(capture,stage,payload,body,raw)
-                    save(stage+'_'+key+'_model_receipt.json',{'request_id':rid,'input_sha256':content_hash(payload),'raw_request_identity':identity,'raw_response_sha256':content_hash(raw),'derived_dependencies_sha256':derived_dependencies,'output_sha256':content_hash(response),'usage':usage,'reused':False})
-                    return response
+                        raise ModelFailure(stage+':'+sanitized_exception(error)['exception_chain'][0]['message']) from error
+                    with protect_result(trace):
+                        usage=self.backend.response_usage(stage,raw,provider=m['provider'],model=m['model'])
+                        captured={'origin_case_id':cid,'request_id':rid,'raw_request_identity':identity,'request_body':body,'raw_provider_response':raw,'usage':usage}
+                        if capture is not None and capture.original_bytes:captured['extraction_raw_pin']=capture.raw_pin
+                        self.model_cache.capture_raw(cache_key,captured)
+                        self.budget.settle(rid,usage)
+                        self.model_cache.store(cache_key,{**captured,'settlement':'verified'})
+                        trace.completed('verified',cache_pin={'path':str(self.model_cache.root/(cache_key+'.json')),'sha256':file_hash(self.model_cache.root/(cache_key+'.json'))})
+                        response=derive_assets(capture,stage,payload,body,raw)
+                        save(stage+'_'+key+'_model_receipt.json',{'request_id':rid,'input_sha256':content_hash(payload),'raw_request_identity':identity,'raw_response_sha256':content_hash(raw),'derived_dependencies_sha256':derived_dependencies,'output_sha256':content_hash(response),'usage':usage,'reused':False})
+                        return response
         def model_uncached(stage,key,payload,cache_key):
-            # No model backend may run without a committed reservation.
+            # Legacy completion callbacks are offline compatibility only.
+            if not self.backend.fixture:raise CaseIntegrity('live_model_backend_requires_raw_transport_and_attempt_evidence')
             if hasattr(self.backend,'continue_work') and not self.backend.continue_work():raise ResourcePause('processing_resource_pause; exact source/model checkpoints retained')
             mkey=request['model_stages'][stage];m=self.budget.models[mkey]
             actual_bound=self.backend.input_upper_bound(stage,payload) if hasattr(self.backend,'input_upper_bound') else len(canonical_json(payload).encode())
@@ -333,6 +345,7 @@ class PilotCaseExecutor:
                             except SeenBlocked as e:
                                 if not str(e).startswith('historical_source_excluded:'):raise
                             else:raise CaseIntegrity('SEEN_replay_fixture_not_in_history')
+                        if hasattr(self.budget,'isolation'):self.budget.isolation.assert_source_allowed(identity)
                         article=self.backend.acquire(spec) # The gate above precedes source acquisition.
                         raw=Path(article).read_bytes()
                         if hashlib.sha256(raw).hexdigest()!=binding['source_sha256']:raise CaseIntegrity('acquired_source_hash_mismatch')
@@ -341,9 +354,9 @@ class PilotCaseExecutor:
                         if machine:
                             from code_engine.research.machine_authority import current_authority
                             current_authority().observe_source({**spec,'article_path':str(article)})
-                        if hasattr(self.backend,'classify_source'):save(identity['pmcid']+'_paper_design_routing.json',self.backend.classify_source(obj))
+                        if hasattr(self.backend,'classify_source'):save(source_work_key(identity)+'_paper_design_routing.json',self.backend.classify_source(obj))
                         if request['evidence_mode']=='authorized_new_pilot':self.seen.check_source(identity,binding={**binding,'article_path':str(article)},case_id=spec.get('exposure_work_id',cid))
-                        local=dest/(identity['pmcid']+'_article.json');local.write_bytes(raw)
+                        local=dest/(source_work_key(identity)+'_article.json');local.write_bytes(raw)
                         sources.append({**spec,'origin_article_path':spec.get('article_path',str(article)),'article_path':str(local)})
                     manifest['sources']=[{'identity':s['identity'],'source_sha256':s['binding']['source_sha256']} for s in sources]
                     if hasattr(self.backend,'coverage'):manifest['literature_coverage']=self.backend.coverage(cid)
@@ -357,7 +370,7 @@ class PilotCaseExecutor:
                         if hasattr(self.backend,'construction_bundles'):
                             many=self.backend.construction_bundles(s)
                             if many is not None:
-                                pmc=s['identity']['pmcid'];plan=self.backend._windowplans[pmc];source_plans[pmc]=plan
+                                pmc=source_work_key(s['identity']);plan=self.backend._windowplans[pmc];source_plans[pmc]=plan
                                 window_states[pmc]={w['window_id']:{k:{'status':'pending','reason':'not_dispatched'} for k in ('builder_v4','quality_v2','experimental_v3_core')} for w in plan['windows']}
                                 save(pmc+'_source_window_plan.json',plan);window_progress();bundles.extend(many);continue
                         if hasattr(self.backend,'construction_bundle'):
@@ -402,12 +415,12 @@ class PilotCaseExecutor:
                     builders=[]
                     for b in bundles:
                         try:
-                            source_pmc=b['source']['identity']['pmcid']
+                            source_pmc=source_work_key(b['source']['identity'])
                             if paper_decisions.get(source_pmc,{}).get('decision')=='EXCLUDED':
                                 if b.get('window'):
                                     window_states[source_pmc][b['window']['window_id']]={k:{'status':'scientifically_excluded','reason':paper_decisions[source_pmc]['reason']} for k in ('builder_v4','quality_v2','experimental_v3_core')};window_progress()
                                 continue
-                            pmc=b['source']['identity']['pmcid'];active_window=(pmc,b['window']['window_id']) if 'window' in b else None;key=pmc+'_'+b['window']['window_id'] if 'window' in b else pmc;bm=self.backend.builder_request(b)
+                            pmc=source_work_key(b['source']['identity']);active_window=(pmc,b['window']['window_id']) if 'window' in b else None;key=pmc+'_'+b['window']['window_id'] if 'window' in b else pmc;bm=self.backend.builder_request(b)
                             save(key+'_builder_request.json',bm);br=model(stage,key,bm['request']);prechecks.validate_builder_response(canonical_json(json.loads(br['choices'][0]['message']['content'])).encode(),b['token'],bm['expected_response_schema'])
                             builders.append((b,bm,br));save(key+'_builder.json',{'request_manifest':bm,'response':br,'fixture':self.backend.fixture})
                             if active_window:window_states[pmc][active_window[1]][stage]={'status':'processed','reason':'frozen_response_validator_passed'};window_progress()
@@ -418,13 +431,14 @@ class PilotCaseExecutor:
                     claims=[]
                     for b,bm,br in builders:
                         try:
-                            pmc=b['source']['identity']['pmcid'];active_window=(pmc,b['window']['window_id']) if 'window' in b else None;key=pmc+'_'+b['window']['window_id'] if 'window' in b else pmc
+                            pmc=source_work_key(b['source']['identity']);active_window=(pmc,b['window']['window_id']) if 'window' in b else None;key=pmc+'_'+b['window']['window_id'] if 'window' in b else pmc
                             if not json.loads(br['choices'][0]['message']['content'])['candidates']:
                                 if active_window:window_states[pmc][active_window[1]][stage]={'status':'not_applicable','reason':'No Builder candidates; frozen Quality requires 1–3, no Quality call or fabricated PASS'};window_progress()
                                 continue
                             qm=self.backend.quality_request(b,bm,br);qr=model(stage,key,qm['request'])
                             projection=project_quality_accepted_builder_claims(document=b['document'],private_source_token=b['token'],source_identity=b['source']['identity'],private_identity=b['private_identity'],builder_request_manifest=bm,builder_response_raw=canonical_json(br).encode(),builder_response_sha256=content_hash(br),quality_request_manifest=qm,quality_response_raw=canonical_json(qr).encode(),quality_response_sha256=content_hash(qr))
                             for claim in projection['claims']:
+                                if '█' in canonical_json(claim.get('builder_candidate',{})):raise ValueError('masked_identity_span_is_not_verbatim_scientific_evidence')
                                 if request['evidence_mode']=='authorized_new_pilot':self.seen.check_candidate(claim['candidate_id'],content_hash(claim['builder_candidate']))
                             claims.extend([{**c,'source_window_id':b['window']['window_id']} if 'window' in b else c for c in projection['claims']]);save(key+'_quality.json',{'request_manifest':qm,'response':qr,'validated_claims':projection['claims'],'fixture':self.backend.fixture})
                             if active_window:window_states[pmc][active_window[1]][stage]={'status':'processed','reason':'frozen_quality_projection_validated'};window_progress()
@@ -450,13 +464,13 @@ class PilotCaseExecutor:
                     if request.get('retained_record_manifest'):
                         from code_engine.research.record_store import load_records
                         records=load_records(request['retained_record_manifest'])
-                        source_map={s['identity']['pmcid']:s for s in sources}
+                        source_map={source_work_key(s['identity']):s for s in sources}
                         for r in records:
-                            if r['source']['identity']['pmcid'] not in source_map:raise CaseIntegrity('retained_record_source_not_selected')
+                            if source_work_key(r['source']['identity']) not in source_map:raise CaseIntegrity('retained_record_source_not_selected')
                             formal=json.loads(r['core'].read_text())['ExperimentalObservationV3']
                             r['inclusion']=inclusion.decide(r['source'],scope_level='observation',scope_identity=formal['observation_id'],observation=formal)
                     for s in ([] if request.get('retained_record_manifest') else sources):
-                        pmc=s['identity']['pmcid']
+                        pmc=source_work_key(s['identity'])
                         if paper_decisions.get(pmc,{}).get('decision')=='EXCLUDED':continue
                         if request['evidence_mode']=='authorized_new_pilot':self.seen.check_source(s['identity'],binding={**s['binding'],'article_path':s['article_path']},case_id=s.get('exposure_work_id',cid))
                         extracted=[]
@@ -465,7 +479,7 @@ class PilotCaseExecutor:
                                 window_states[pmc][window['window_id']][stage]={'status':'pending','reason':'Upstream window failed; other windows continue'};window_progress();continue
                             try:
                                 active_window=(pmc,window['window_id']) if window else None;key=pmc+'_'+window['window_id'] if window else pmc
-                                payload={'source_sha256':s['binding']['source_sha256'],'article':json.loads(Path(s['article_path']).read_text()),'source_artifact':s.get('origin_article_path',s['article_path']),'quality_claims':[c for c in claims if c['source_identity']['pmcid']==pmc and (not window or window['window_id'] in c.get('source_window_occurrences',[]))]}
+                                payload={'source_sha256':s['binding']['source_sha256'],'article':json.loads(Path(s['article_path']).read_text()),'source_artifact':s.get('origin_article_path',s['article_path']),'quality_claims':[c for c in claims if source_work_key(c['source_identity'])==pmc and (not window or window['window_id'] in c.get('source_window_occurrences',[]))]}
                                 if window:payload['window']=window
                                 native_pin=request.get('native_representation_handoffs',{}).get(pmc)
                                 if native_pin:
@@ -483,7 +497,7 @@ class PilotCaseExecutor:
                                     try:joint=model('joint_extraction_v2_candidate',key,payload)
                                     except (ValueError,KeyError,TypeError) as error:
                                         joint={'schema_version':'research_grade_joint_v2_candidate_adapter_v1','status':'FAILED_VALIDATION',
-                                            'reason':str(error),'production_status':'not_activated','scientific_authorization':False}
+                                            'reason':sanitized_exception(error)['exception_chain'][0]['message'],'production_status':'not_activated','scientific_authorization':False}
                                     joint_candidates.append(joint)
                                     save(key+'_joint_extraction_v2_candidate.json',joint)
                                 if window:window_states[pmc][window['window_id']][stage]={'status':'failed_validation' if (out or {}).get('assembly_failures') or (out or {}).get('incomplete',{}).get('rejected') or (out or {}).get('incomplete',{}).get('provider_parse_error') else 'processed','reason':'Actual response retained; parse/assembly failures do not imply source completion','rejected_observations':len((out or {}).get('incomplete',{}).get('rejected',[])),'output_state':'empty' if out is not None and 'formal_v3' in out.get('incomplete',{}) and not out.get('incomplete',{}).get('formal_v3',{}).get('experimental_observations') and not out.get('records') and not out.get('core_utf8') and not out.get('incomplete',{}).get('rejected') and not out.get('incomplete',{}).get('provider_parse_error') else 'nonempty_or_unresolved'};window_progress()
@@ -502,7 +516,7 @@ class PilotCaseExecutor:
                                 from code_engine.orchestration.pilot_native_representation import load_native_bound_packet_v1
                                 bound=load_native_bound_packet_v1(packet,prompt,core,out['native_representation_binding'])
                             else:bound=load_bound_packet(packet,prompt,core)
-                            if bound.input_hashes['source']!=s['binding']['source_sha256'] or bound.packet['source']['pmcid']!=pmc:raise CaseIntegrity('experimental_core_unrelated_source')
+                            if bound.input_hashes['source']!=s['binding']['source_sha256'] or bound.packet['source'].get('pmcid')!=s['identity'].get('pmcid') or str(bound.packet['source'].get('pmid'))!=str(s['identity'].get('pmid')):raise CaseIntegrity('experimental_core_unrelated_source')
                             prepared=prepare_experimental_handoff(json.loads(core.read_text()),d)
                             lineage=out.get('v3_lineage')
                             if out.get('v3_lineage_material'):
@@ -518,7 +532,7 @@ class PilotCaseExecutor:
                                     context_assets.append({'observation_id':formal['observation_id'],'pin':records[-1]['context_asset_pin'],
                                         'coverage':context['coverage'],'authority':context['authority'],'formal_context_status':context['formal_context_status']})
                                 except (ValueError,KeyError,TypeError,IndexError,OSError) as error:
-                                    context_assets.append({'observation_id':formal['observation_id'],'status':'INVALID_SOURCE_BOUND_CONTEXT','reason':str(error)})
+                                    context_assets.append({'observation_id':formal['observation_id'],'status':'INVALID_SOURCE_BOUND_CONTEXT','reason':sanitized_exception(error)['exception_chain'][0]['message']})
                                 durable(dest/'context_assets_summary.json',canonical_json({'schema_version':'pilot_context_assets_summary_v1','observations':context_assets,'scientific_authorization':False})+'\n')
                             obs_decision=inclusion.decide(s,scope_level='observation',scope_identity=formal['observation_id'],observation=formal)
                             inclusion.decide(s,scope_level='experiment',scope_identity=formal['experiment']['experiment_id'],observation=formal)
@@ -548,7 +562,7 @@ class PilotCaseExecutor:
                             r['inclusion']=inclusion.decide(r['source'],scope_level='observation',scope_identity=formal['observation_id'],observation=formal)
                             if r['inclusion']['assessment_state']!='ASSESSED':invalid.append({'observation_id':formal['observation_id'],'reason':r['inclusion']['reason']})
                         except (ValueError,KeyError,TypeError,IndexError,OSError) as error:
-                            r['inclusion']={**r['inclusion'],'assessment_state':'INVALID_ASSESSMENT','decision':'UNCERTAIN','downstream_processing_permitted':False,'reason':str(error)}
+                            r['inclusion']={**r['inclusion'],'assessment_state':'INVALID_ASSESSMENT','decision':'UNCERTAIN','downstream_processing_permitted':False,'reason':sanitized_exception(error)['exception_chain'][0]['message']}
                             r['inclusion']['revision_identity']='scientific_inclusion_revision:'+content_hash({k:v for k,v in r['inclusion'].items() if k!='revision_identity'})
                             inclusion.rows.append(r['inclusion'])
                             invalid.append({'record_key':r['record_key'],'reason':type(error).__name__+':'+str(error)})
@@ -594,10 +608,10 @@ class PilotCaseExecutor:
                                     outcome.update(status='model_response_invalid',reason=raw['incomplete'],raw_output=raw)
                                 else:outcome=assess_stage(prepared_linkage,raw,proposal_origin='offline_transport_fixture_not_provider_linkage_output' if self.backend.fixture else 'provider_linkage_response')
                         except (ModelFailure,BudgetStop,ResourcePause) as error:
-                            outcome.update(status='model_failed_or_interrupted',reason=type(error).__name__+':'+str(error))
+                            outcome.update(status='model_failed_or_interrupted',reason=type(error).__name__+':'+sanitized_exception(error)['exception_chain'][0]['message'])
                             save(key+'_linkage_outcome.json',outcome);raise
                         except (ValueError,KeyError,TypeError) as error:
-                            outcome.update(status='rejected_input_or_response',reason=type(error).__name__+':'+str(error))
+                            outcome.update(status='rejected_input_or_response',reason=type(error).__name__+':'+sanitized_exception(error)['exception_chain'][0]['message'])
                         save(key+'_linkage_outcome.json',outcome)
                         from code_engine.orchestration.pilot_semantic_grounding import run_semantic_stage,NO_AUTHORITY
                         try:semantic=run_semantic_stage(prepared_linkage,outcome,request,r['inclusion'])
@@ -614,7 +628,7 @@ class PilotCaseExecutor:
                     if stage not in request['model_stages']:
                         event(stage,'skipped','No AI review configured; no synthetic review substituted.');continue
                     for r in records:
-                        pmc=r['source']['identity']['pmcid'];key=r.get('record_key',pmc);out=model(stage,key,{'packet':json.loads(r['packet'].read_text()),'core':json.loads(r['core'].read_text()),'prompt':r['prompt'].read_text()})
+                        pmc=source_work_key(r['source']['identity']);key=r.get('record_key',pmc);out=model(stage,key,{'packet':json.loads(r['packet'].read_text()),'core':json.loads(r['core'].read_text()),'prompt':r['prompt'].read_text()})
                         if r.get('native_representation_binding'):
                             from code_engine.orchestration.pilot_native_representation import load_native_bound_packet_v1
                             review_bound=load_native_bound_packet_v1(r['packet'],r['prompt'],r['core'],r['native_representation_binding'])

@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from itertools import combinations
 from pathlib import Path
+from code_engine.research.publication_identity import publication_key
 from typing import Literal
 import json
 
@@ -235,7 +236,7 @@ def build_propositions(request, ledger, records, *, bindings):
             if file_hash(Path(p.source_packet_pin['path'])) != p.source_packet_pin['sha256']:
                 raise ValueError('comparison_packet_hash_drift')
             source = bound.packet['source']; actual = source.get('article_sha256') or source.get('article_json_sha256')
-            if actual != row['source_content_sha256'] or source['pmcid'] != row['source_identity']['pmcid']:
+            if actual != row['source_content_sha256'] or source.get('pmcid') != row['source_identity'].get('pmcid') or str(source.get('pmid'))!=str(row['source_identity'].get('pmid')):
                 raise ValueError('comparison_packet_source_mismatch')
         r = native.get(p.native_observation_id); revision = None; readiness = None; native_signature = None
         if p.native_observation_id is not None:
@@ -284,7 +285,7 @@ def compare_pair(a, b, assessment=None):
     independent = publication_identity_distinct(ia,ib)
     result = {**AUTHORITY, 'evidence_origin': 'SOFTWARE_FIXTURE' if a.get('provenance') == b.get('provenance') == 'SOFTWARE_FIXTURE' else 'source_bound_generated_candidate' if a.get('provenance','').startswith('native_source_assessment_generation_v1') else 'source_bound_Work_provisional', 'pair_id': content_hash([a['proposition_identity'], b['proposition_identity']]),
         'proposition_keys': [a['key'], b['key']], 'proposition_identities': [a['proposition_identity'], b['proposition_identity']],
-        'publication_group': sorted({ia.get('pmcid'), ib.get('pmcid')} - {None}),
+        'publication_group': sorted({publication_key(ia),publication_key(ib)}),
         'independent_publications': independent, 'shared_experiment': independent is False and
             a['experiment_identity'] is not None and a['experiment_identity'] == b['experiment_identity'],
         'shared_cohort': independent is False and a['cohort_dependency'] is not None and a['cohort_dependency'] == b['cohort_dependency'],
@@ -446,16 +447,16 @@ def run_comparison(request, ledger, records, *, bindings):
         decision = decisions.get(frozenset((a['key'], b['key'])))
         if decision and decision.left != a['key']: a, b = b, a
         pairs.append(compare_pair(a, b, decision))
-    publications = sorted({p['publication']['pmcid'] for p in props})
+    publications = sorted({publication_key(p['publication']) for p in props})
     groups = {}
     for p in pairs:
         if p['independent_publications']:
             key = '|'.join(p['publication_group']); groups.setdefault(key, []).append(p['pair_id'])
     hypotheses = [h for p in pairs for h in p['hypotheses']]
     counts = {'publications': len(publications),
-        'experiments_with_reported_identity': len({(p['publication']['pmcid'], p['experiment_identity']) for p in props if p['experiment_identity']}),
+        'experiments_with_reported_identity': len({(publication_key(p['publication']), p['experiment_identity']) for p in props if p['experiment_identity']}),
         'experiment_identity_missing': sum(p['experiment_identity'] is None for p in props),
-        'observations': len({(p['publication']['pmcid'], p['scope_identity']) for p in props}),
+        'observations': len({(publication_key(p['publication']), p['scope_identity']) for p in props}),
         'candidate_pairs': len(pairs), 'independent_publication_pairs': len(groups),
         'within_publication_pairs_retained_not_replications': sum(p['independent_publications'] is False for p in pairs),
         'comparable_pairs': sum(p['alignment'] == 'SAME_PROPOSITION_CANDIDATE' for p in pairs),
@@ -467,12 +468,12 @@ def run_comparison(request, ledger, records, *, bindings):
         'bindings': bindings, 'propositions': props, 'pairs': pairs, 'publication_dependencies': groups,
         'denominators': counts, 'hypotheses': hypotheses, 'formal_authority_blockers': FORMAL_BLOCKERS,
         'dependence_inventory': [{'publication': pmc,
-            'observation_keys': [p['key'] for p in props if p['publication']['pmcid'] == pmc],
-            'known_experiment_groups': {exp: [p['key'] for p in props if p['publication']['pmcid'] == pmc and p['experiment_identity'] == exp]
-                for exp in sorted({p['experiment_identity'] for p in props if p['publication']['pmcid'] == pmc and p['experiment_identity']})},
-            'cohort_groups': {cohort: [p['key'] for p in props if p['publication']['pmcid'] == pmc and p['cohort_dependency'] == cohort]
-                for cohort in sorted({p['cohort_dependency'] for p in props if p['publication']['pmcid'] == pmc and p['cohort_dependency']})},
-            'unreported_experiment_scope_count': sum(p['experiment_identity'] is None for p in props if p['publication']['pmcid'] == pmc)}
+            'observation_keys': [p['key'] for p in props if publication_key(p['publication']) == pmc],
+            'known_experiment_groups': {exp: [p['key'] for p in props if publication_key(p['publication']) == pmc and p['experiment_identity'] == exp]
+                for exp in sorted({p['experiment_identity'] for p in props if publication_key(p['publication']) == pmc and p['experiment_identity']})},
+            'cohort_groups': {cohort: [p['key'] for p in props if publication_key(p['publication']) == pmc and p['cohort_dependency'] == cohort]
+                for cohort in sorted({p['cohort_dependency'] for p in props if publication_key(p['publication']) == pmc and p['cohort_dependency']})},
+            'unreported_experiment_scope_count': sum(p['experiment_identity'] is None for p in props if publication_key(p['publication']) == pmc)}
             for pmc in publications],
         'validation_requirements': [r for h in hypotheses for r in h['validation_requirement_records']],
         'coverage': {'pair_capacity': limit, 'unprocessed_pair_count': len(props)*(len(props)-1)//2-len(pairs),
