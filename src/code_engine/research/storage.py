@@ -5,7 +5,22 @@ from pathlib import Path
 from datetime import datetime, timezone
 import fcntl, hashlib, json, os, re, sqlite3, uuid
 
-MAX_DOWNLOADS = 499
+MAX_DOWNLOADS = 499  # historical bounded contract only
+
+def exhaustive(controls):
+    return controls.get("coverage_mode") == "exhaustive"
+
+def validate_controls(controls):
+    if exhaustive(controls):
+        if any(controls.get(k) is not None for k in ("max_downloads", "max_deep_papers", "max_pairs")):
+            raise ValueError("exhaustive_mode_forbids_selection_caps_use_bounded_mode")
+        if type(controls.get("batch_size", 20)) is not int or controls.get("batch_size", 20) < 1:
+            raise ValueError("positive_batch_size_required")
+    else:
+        if type(controls.get("max_downloads")) is not int or not 1 <= controls["max_downloads"] <= MAX_DOWNLOADS:
+            raise ValueError("max_downloads_must_be_1_to_499")
+        if any(type(controls.get(k)) is not int or controls[k] < 0 for k in ("max_deep_papers", "max_pairs")):
+            raise ValueError("negative_processing_capacity")
 
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -42,17 +57,18 @@ class RunStore:
 
     def create(self, query, controls):
         if not query.strip(): raise ValueError("query_required")
-        if not 1 <= controls["max_downloads"] <= MAX_DOWNLOADS: raise ValueError("max_downloads_must_be_1_to_499")
-        if controls["max_deep_papers"] < 0 or controls["max_pairs"] < 0: raise ValueError("negative_processing_capacity")
+        validate_controls(controls)
         self.case.mkdir(parents=True, exist_ok=True)
         with lock(self.case / ".case.lock"):
             cp = self.case / "case.json"
             if cp.exists():
                 old = json.loads(cp.read_text())
                 if old["query"] != query: raise ValueError("case_query_is_immutable_use_new_case_id")
-                if controls["max_downloads"] > old["max_downloads"]:
+                if old.get("coverage_mode", "bounded") != controls.get("coverage_mode", "bounded"):
+                    raise ValueError("case_coverage_contract_is_immutable_use_new_case_id")
+                if old["max_downloads"] is not None and (controls["max_downloads"] is None or controls["max_downloads"] > old["max_downloads"]):
                     raise ValueError("case_download_limit_cannot_be_increased_by_new_run")
-            else: atomic(cp, {"case_id": self.case_id, "query": query, "max_downloads": controls["max_downloads"]})
+            else: atomic(cp, {"case_id": self.case_id, "query": query, "max_downloads": controls["max_downloads"], "coverage_mode": controls.get("coverage_mode", "bounded")})
             rid = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "_" + uuid.uuid4().hex[:12]
             path = self.case / "runs" / rid; path.mkdir(parents=True)
             request = {"schema_version": "development_research_run_v1", "case_id": self.case_id,
@@ -109,16 +125,17 @@ class RunStore:
 class DownloadLedger:
     """Case-wide identity-alias and conservative slot ledger, across all runs."""
     def __init__(self, path, cap):
-        if type(cap) is not int or not 1 <= cap <= MAX_DOWNLOADS: raise ValueError("invalid_download_cap")
+        if cap is not None and (type(cap) is not int or not 1 <= cap <= MAX_DOWNLOADS): raise ValueError("invalid_download_cap")
         self.path = Path(path); self.path.parent.mkdir(parents=True, exist_ok=True); self.cap = cap
         with self.tx() as d:
             d.executescript("CREATE TABLE IF NOT EXISTS slots(id TEXT PRIMARY KEY,state TEXT,artifact TEXT);"
                            "CREATE TABLE IF NOT EXISTS aliases(alias TEXT PRIMARY KEY,id TEXT REFERENCES slots(id));"
                            "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);")
             old = d.execute("SELECT value FROM meta WHERE key='cap'").fetchone()
-            if old and cap > int(old[0]): raise ValueError("case_download_limit_increase_forbidden")
-            d.execute("INSERT OR IGNORE INTO meta VALUES('cap',?)", (str(cap),))
-            self.cap = min(cap, int(old[0])) if old else cap
+            old_cap = None if not old or old[0] == "unlimited" else int(old[0])
+            if old and old_cap is not None and (cap is None or cap > old_cap): raise ValueError("case_download_limit_increase_forbidden")
+            d.execute("INSERT OR IGNORE INTO meta VALUES('cap',?)", ("unlimited" if cap is None else str(cap),))
+            self.cap = min(cap, old_cap) if cap is not None and old_cap is not None else cap
 
     @contextmanager
     def tx(self):
@@ -157,7 +174,7 @@ class DownloadLedger:
                 if row["state"] in ("RESERVED", "UNKNOWN"): raise ValueError("download_in_flight_unknown_requires_reconciliation")
                 return key, json.loads(row["artifact"])
             count = d.execute("SELECT count(*) FROM slots WHERE state IN ('AVAILABLE','RESERVED','UNKNOWN')").fetchone()[0]
-            if count >= self.cap: raise ValueError("case_download_cap_reached")
+            if self.cap is not None and count >= self.cap: raise ValueError("case_download_cap_reached")
             key = digest(aliases)
             d.execute("INSERT INTO slots VALUES(?,'RESERVED',NULL)", (key,))
             for a in aliases: d.execute("INSERT INTO aliases VALUES(?,?)", (a, key))
@@ -189,7 +206,8 @@ def local_accounting(case):
     if path.is_file():
         with sqlite3.connect("file:" + str(path) + "?mode=ro", uri=True) as db:
             counts = dict(db.execute("SELECT state,count(*) FROM slots GROUP BY state"))
-            cap = int(db.execute("SELECT value FROM meta WHERE key='cap'").fetchone()[0])
+            raw_cap = db.execute("SELECT value FROM meta WHERE key='cap'").fetchone()[0]
+            cap = None if raw_cap == "unlimited" else int(raw_cap)
         result["downloads"] = {"counts": counts, "success_count": counts.get("AVAILABLE",0),
                                "max_downloads": cap}
     for name in ("costs.sqlite", "costs-offline.sqlite"):

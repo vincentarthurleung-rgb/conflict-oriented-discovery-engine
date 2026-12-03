@@ -15,8 +15,9 @@ from code_engine.corpus.historical_seen import SeenBlocked
 class ResourcePause(RuntimeError):pass
 
 class PilotCorpus:
- def __init__(self,path:Path,*,seen,client,relevance,acquire,page_size=100,min_interval=0.34,sleep=time.sleep,clock=time.monotonic):
+ def __init__(self,path:Path,*,seen,client,relevance,acquire,page_size=100,min_interval=0.34,sleep=time.sleep,clock=time.monotonic,include_uncertain=False):
   if type(page_size) is not int or not 1<=page_size<=1000 or min_interval<0:raise ValueError('invalid_transport_controls')
+  self.include_uncertain=include_uncertain
   self.path=Path(path);self.path.parent.mkdir(parents=True,exist_ok=True);self.seen=seen;self.client=client;self.relevance=relevance;self.acquire=acquire;self.page_size=page_size;self.interval=min_interval;self.sleep=sleep;self.clock=clock;self.last=None
   with self.tx() as d:
    d.executescript('CREATE TABLE IF NOT EXISTS cases(case_id TEXT PRIMARY KEY,request_hash TEXT,payload TEXT);CREATE TABLE IF NOT EXISTS pages(case_id TEXT,query_id TEXT,cursor INTEGER,total INTEGER,done INTEGER,payload TEXT,PRIMARY KEY(case_id,query_id,cursor));CREATE TABLE IF NOT EXISTS papers(paper_key TEXT PRIMARY KEY,metadata TEXT,status TEXT,artifact TEXT,error TEXT);CREATE TABLE IF NOT EXISTS membership(case_id TEXT,paper_key TEXT,decision TEXT,reason TEXT,query_ids TEXT,PRIMARY KEY(case_id,paper_key));CREATE TABLE IF NOT EXISTS resolution(case_id TEXT,query_id TEXT,cursor INTEGER,ordinal INTEGER,paper_key TEXT,decision TEXT,reason TEXT,PRIMARY KEY(case_id,query_id,cursor,ordinal));CREATE TABLE IF NOT EXISTS discovery(case_id TEXT,query_id TEXT,cursor INTEGER,ordinal INTEGER,payload TEXT,PRIMARY KEY(case_id,query_id,cursor,ordinal));')
@@ -99,7 +100,7 @@ class PilotCorpus:
  def download(self,cid,*,continue_work=lambda:True,retry_failed=False):
   # A single writer lease around each download prevents cross-case duplicate
   # downloads. It also bounds download concurrency without an article quota.
-  with self.tx() as d:keys=[r[0] for r in d.execute("SELECT paper_key FROM membership WHERE case_id=? AND decision='eligible' ORDER BY paper_key",(cid,))]
+  with self.tx() as d:keys=[r[0] for r in d.execute("SELECT paper_key FROM membership WHERE case_id=? AND (decision='eligible' OR (? AND decision='uncertain')) ORDER BY paper_key",(cid,self.include_uncertain))]
   for key in keys:
    if not continue_work():raise ResourcePause('download_resource_pause; remaining sources retained')
    with self.tx() as d:
@@ -125,10 +126,10 @@ class PilotCorpus:
    discovered=d.execute('SELECT count(*) FROM discovery WHERE case_id=?',(cid,)).fetchone()[0]
    resolved=d.execute('SELECT count(*) FROM resolution WHERE case_id=?',(cid,)).fetchone()[0]
   exhausted=all(any(p['query_id']==q['query_id'] and p['done'] for p in pages) for q in request['queries'])
-  unresolved=sum(r['decision'] not in ('eligible','excluded') for r in rows)
-  pending=sum(r['decision']=='eligible' and r['status'] in ('pending','failed') for r in rows)
+  unresolved=sum(r['decision'] not in ('eligible','excluded','uncertain') or (r['decision']=='uncertain' and not self.include_uncertain) for r in rows)
+  pending=sum((r['decision']=='eligible' or (self.include_uncertain and r['decision']=='uncertain')) and r['status'] in ('pending','failed') for r in rows)
   return {'case_id':cid,'queries':request['queries'],'inclusion_criteria':request['inclusion_criteria'],'exclusion_criteria':request['exclusion_criteria'],'search_exhausted':exhausted,'scientific_completion':False,'membership_decision_semantics':'retrieval_acquisition_eligibility_only_not_scientific_inclusion','retrieved_metadata_rows':discovered,'unique_case_papers':len(rows),'remaining_unprocessed':pending+unresolved+max(0,discovered-resolved),'partial':not exhausted or pending>0 or unresolved>0,'unresolved_metadata_rows':discovered-resolved,'duplicate_metadata_rows':resolved-len(rows),'page_size':self.page_size,'paper_count_limit':None,'max_concurrency':1,'papers':rows,'pages':[{k:p[k] for k in ('query_id','cursor','total','done')} for p in pages]}
  def selected(self,cid):
-  with self.tx() as d:rows=[dict(x) for x in d.execute("SELECT p.*,m.query_ids,m.decision,m.reason FROM papers p JOIN membership m USING(paper_key) WHERE m.case_id=? AND m.decision='eligible' AND p.status='available' ORDER BY p.paper_key",(cid,))]
+  with self.tx() as d:rows=[dict(x) for x in d.execute("SELECT p.*,m.query_ids,m.decision,m.reason FROM papers p JOIN membership m USING(paper_key) WHERE m.case_id=? AND (m.decision='eligible' OR (? AND m.decision='uncertain')) AND p.status='available' ORDER BY p.paper_key",(cid,self.include_uncertain))]
   for r in rows:
    a=json.loads(r['artifact']);meta=json.loads(r['metadata']);yield {'retrieval_eligibility':r['decision'],'retrieval_reason':r['reason'],'query_ids':json.loads(r['query_ids']),'identity':{k:meta[k] for k in ('pmid','pmcid','doi')},'binding':{**a,'verified_identity':{k:meta[k] for k in ('pmid','pmcid','doi')},'verification_basis':'NCBI_JATS_identity_binding'},'article_path':a['article_path'],'handoff':a.get('handoff'),'exposure_work_id':'paper:'+str(meta.get('pmid') or meta.get('pmcid'))}

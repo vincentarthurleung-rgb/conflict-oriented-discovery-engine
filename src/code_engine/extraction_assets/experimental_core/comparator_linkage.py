@@ -7,8 +7,10 @@ from typing import Any
 from .identities import core_identity
 
 
-def _norm(value: str | None) -> str:
-    return re.sub(r"\s+", " ", (value or "").strip().casefold())
+def _norm(value: Any) -> str:
+    # V3 factor projections retain structured extracted_value objects. They
+    # are not comparator phrases and must never be stringified or inferred.
+    return re.sub(r"\s+", " ", value.strip().casefold()) if isinstance(value,str) else ""
 
 
 def recover_comparator(

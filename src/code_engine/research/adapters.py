@@ -11,7 +11,7 @@ from code_engine.acquisition.pilot_source_adapter import CorpusStageCatalog, Pro
 from code_engine.acquisition.pilot_ncbi import PartitionedNCBIClient
 from code_engine.orchestration.pilot_backend import ExistingStagesBackend
 from code_engine.orchestration.pilot_case import PilotCaseExecutor
-from .storage import DownloadLedger, RunStore, file_hash, digest, atomic, canonical
+from .storage import exhaustive, DownloadLedger, RunStore, file_hash, digest, atomic, canonical
 
 class DevelopmentSources:
     root = "DEVELOPMENT_RESEARCH_RUN_NOT_A_HISTORICAL_EXCLUSION_CERTIFICATE"
@@ -56,11 +56,36 @@ class ResearchCatalog(CorpusStageCatalog):
 
 def make_catalog(case_root, run, request, frozen, controls, *, offline, metadata_client=None, source_transport=None):
     registry = DevelopmentSources()
-    client = metadata_client or PartitionedNCBIClient(run / "search_partitions", execute_authorized=not offline)
+    client = metadata_client or PartitionedNCBIClient((case_root / "exhaustive_search" if exhaustive(controls) else run / "search_partitions"), execute_authorized=not offline)
     if offline and not getattr(client, "fixture", False): raise ValueError("offline_metadata_transport_required")
     if offline and not getattr(source_transport, "offline", False): raise ValueError("offline_source_transport_required")
     acquirer = ProspectiveSourceAcquirer(case_root / "sources", repository=Path(__file__).resolve().parents[3],
                                         execute_authorized=not offline, transport=source_transport)
+    if exhaustive(controls):
+        original_acquirer=acquirer
+        cached_root=Path(controls["source_cache_root"]) if controls.get("source_cache_root") else None
+        if cached_root:
+            marker=cached_root/'cache_namespace.json'
+            expected='OFFLINE_TRANSPORT_REPLAY' if offline else 'AUTHORIZED_LIVE'
+            if not marker.is_file() or json.loads(marker.read_text()).get('mode')!=expected:
+                raise ValueError('verified_source_cache_namespace_missing_or_offline_live_mismatch')
+        def exhaustive_acquire(meta):
+            if not meta.get("pmcid") or not meta.get("doi"):
+                return {"status":"unavailable","reason":"Current verified OA/JATS adapter requires PMID, PMCID and DOI; publisher-only access not implemented"}
+            source_acquirer=original_acquirer
+            if cached_root and (cached_root/str(meta["pmid"])/"journal/request_manifest.json").is_file():
+                # The original controller revalidates identity, correction,
+                # license, source bytes and immutable handoff before reuse.
+                source_acquirer=ProspectiveSourceAcquirer(cached_root, repository=Path(__file__).resolve().parents[3],
+                    execute_authorized=not offline, transport=source_transport)
+            result=source_acquirer(meta)
+            if result.get('status')=='unavailable' and result.get('evidence_index'):
+                index=json.loads(Path(result['evidence_index']).read_text())
+                attempts=index.get('attempts',[])
+                if attempts and not attempts[-1].get('gates'):
+                    return {**result,'status':'failed','reason':'Source transport/technical failure; not an established absence of accessible full text'}
+            return result
+        acquirer=exhaustive_acquire
     ledger = DownloadLedger(case_root / "downloads.sqlite", controls["max_downloads"])
     cont = lambda: not (run / "cancel.request.json").exists()
     capped = CappedAcquirer(ledger, acquirer, cont)
@@ -79,15 +104,20 @@ def make_catalog(case_root, run, request, frozen, controls, *, offline, metadata
         if not text.strip() or not primary:
             return {"eligible": None, "reason": "metadata_or_frozen_primary_terms_missing; no relevance invented"}
         if not any(matches(t) for t in primary):
-            return {"eligible": False, "reason": "no_frozen_primary_term_in_official_metadata; not scientific exclusion"}
+            return {"eligible": None if exhaustive(controls) else False, "reason": "no_frozen_primary_term_in_official_metadata; not scientific exclusion"}
         if secondary and not any(matches(t) for t in secondary):
             return {"eligible": None, "reason": "endpoint_or_context_not_established_from_metadata; retained unresolved"}
         return {"eligible": True, "reason": "Frozen primary and endpoint/context metadata match; comparability NOT inferred"}
     def early_relevance(frozen_case, meta):
         return {**relevance(frozen_case,meta), 'assessment_level':'EARLY_METADATA_RELEVANCE',
                 'observation_scientific_applicability':'NOT_EVALUATED', 'scientific_authorization':False}
-    corpus = PilotCorpus(run / "corpus.sqlite", seen=registry, client=client, relevance=early_relevance,
-                         acquire=capped, min_interval=0 if offline else .34)
+    corpus_path=case_root/'exhaustive_corpus.sqlite' if exhaustive(controls) else run/'corpus.sqlite'
+    if exhaustive(controls) and frozen.get('coverage_plan_contract') in ('primary-scope-v1','primary-scope-v2'):
+        # Replanning versions the candidate set while retaining the same Case
+        # spend ledger, verified physical sources and historical corpus.
+        corpus_path=case_root/'exhaustive_corpora'/digest(frozen)/'corpus.sqlite'
+    corpus = PilotCorpus(corpus_path, seen=registry, client=client, relevance=early_relevance,
+                         acquire=capped, min_interval=0 if offline else .34, include_uncertain=exhaustive(controls))
     catalog = ResearchCatalog(corpus, {request["case_id"]: frozen}, execute_authorized=not offline,
                               continue_work=cont, max_deep_papers=controls["max_deep_papers"])
     return catalog, registry, ledger
@@ -136,13 +166,16 @@ def frozen_scientific_inputs(run, request):
 
 def execute_modern(run, request, budget, catalog, registry, transport, *, frozen_inputs=None):
     frozen_inputs = frozen_inputs or frozen_scientific_inputs(run, request)
+    if exhaustive(request["controls"]):
+        from .exhaustive import execute_exhaustive
+        return execute_exhaustive(run, request, budget, catalog, registry, transport, frozen_inputs)
     pricing = {s: budget.models[s] for s in ("builder_v4", "quality_v2", "experimental_v3_core")}
-    for stage in ('scientific_inclusion_model','scientific_comparison_model','joint_extraction_v2_candidate'):
+    for stage in ('scientific_inclusion_model','scientific_comparison_model','joint_extraction_v2_candidate','machine_scientific_review'):
         if stage in budget.models: pricing[stage] = budget.models[stage]
     if "source_grounded_linkage" in budget.models:
         pricing["source_grounded_linkage"] = budget.models["source_grounded_linkage"]
     backend = ExistingStagesBackend(repository=Path(__file__).resolve().parents[3], catalog=catalog,
-                                    transport=transport, pricing=pricing)
+                                    transport=transport, pricing=pricing,machine_reviewed=request['controls'].get('execution_profile')=='machine-reviewed-v1')
     modern = {"case_id": request["case_id"], "question": request["query"],
               "scope": {"review_scope": "DEVELOPMENT_RESEARCH_RUN"}, "evidence_mode": "development_research_run",
               "model_stages": {s: s for s in pricing}, "max_pairs": request["controls"]["max_pairs"]}
@@ -158,6 +191,15 @@ def execute_modern(run, request, budget, catalog, registry, transport, *, frozen
         else: modern['unresolved_scientific_scope'][dimension]={'state':'UNKNOWN_OR_AMBIGUOUS','intake_values':values}
     modern['assessment_generation'] = 'native_source_assessment_generation_v1'
     modern['preserve_extraction_assets'] = True
+    if request['controls'].get('execution_profile')=='machine-reviewed-v1':
+        from .machine_policy import validate_policy
+        from .machine_authority import MachineAuthority
+        validate_policy(budget.config)
+        modern['execution_profile']='machine-reviewed-v1'
+        authority=MachineAuthority(run.parents[1]/('.machine_authority_offline' if backend.fixture else '.machine_authority'),fixture=backend.fixture)
+        with authority.active():
+            return PilotCaseExecutor(run/'science',registry,budget,backend,
+                model_cache=SourceModelCache(run.parents[1]/'shared_model_cache')).run(modern)
     package = PilotCaseExecutor(run / "science", registry, budget, backend,
         model_cache=SourceModelCache(run.parents[1] / "shared_model_cache")).run(modern)
     return package

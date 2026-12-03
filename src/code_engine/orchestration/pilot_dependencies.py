@@ -15,6 +15,7 @@ DEFAULT_REVIEW_PROMPT = "runs/20261017_code_ai_first_scientific_review_shadow_se
 # Paths are explicit, bounded, and grouped by the effective caller they affect.
 DEPENDENCIES = {
     "executor_and_product": (
+        'research/machine_policy.py','research/machine_authority.py','research/machine_review.py','research/machine_pipeline.py','research/machine_publication.py','research/machine_projection.py','research/machine_operator.py','research/machine_client.py','research/machine_acceptance.py','research/machine_links.py',
         "orchestration/pilot_extraction_assets.py", "orchestration/pilot_context_assets.py", "orchestration/pilot_joint_extraction.py",
         "orchestration/pilot_assessment_generation.py", "orchestration/pilot_formal_dispatch.py", "orchestration/pilot_dependencies.py", "acquisition/pilot_corpus.py", "orchestration/pilot_runtime.py", "orchestration/pilot_case.py",
         "orchestration/pilot_backend.py", "orchestration/pilot_linkage.py", "orchestration/pilot_inclusion.py", "orchestration/pilot_comparison.py", "orchestration/pilot_semantic_grounding.py", "orchestration/pilot_native_representation.py", "orchestration/pilot_native_proposition_binding.py", "orchestration/pilot_identity_evidence.py", "orchestration/pilot_hif_identity_verification.py", "orchestration/pilot_budget.py",

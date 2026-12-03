@@ -1,6 +1,7 @@
 """Flask application for authenticated C.O.D.E. Atlas previews."""
 from __future__ import annotations
 import logging
+import os
 import secrets
 import hashlib
 import json
@@ -251,6 +252,12 @@ def create_app(display_kg_root,review_root=None,*,require_auth=False,users_file=
         ident_for_gate=current_identity()
         if ident_for_gate.get("must_change_password") and path not in {"/api/session","/api/logout","/api/account","/api/account/change-password"} and not path.startswith("/api/password-reset/"):
             return jsonify({"error":"password_change_required"}),403
+        if path=='/api/system-a-machine-results':
+            if request.method!='GET':return jsonify(error='read_only_system_a_snapshot'),405
+            if current_role() in ('reviewer','adjudicator'):return jsonify(error='blind_review_scope_excludes_machine_decisions'),403
+            from .machine_results import read_results
+            research_root=os.environ.get('SYSTEM_A_RESEARCH_ROOT',str(Path(__file__).resolve().parents[4]/'research_runs'))
+            return jsonify(read_results(research_root))
         if path.startswith("/api/password-reset/"):
             token=path.removeprefix("/api/password-reset/")
             if request.method=="GET":return jsonify({"valid":True})

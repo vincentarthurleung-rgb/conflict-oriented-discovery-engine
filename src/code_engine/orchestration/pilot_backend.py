@@ -53,7 +53,9 @@ class PilotProviderTransport:
    raise
 
 class ExistingStagesBackend:
- def __init__(self,*,repository,catalog,transport,pricing,annotations=None,review_prompt=None,linkage_inputs=None,linkage_replays=None):
+ def __init__(self,*,repository,catalog,transport,pricing,annotations=None,review_prompt=None,linkage_inputs=None,linkage_replays=None,machine_reviewed=False):
+  self.machine_reviewed=machine_reviewed
+  if machine_reviewed and (annotations or linkage_replays):raise ValueError('machine_mode_forbids_legacy_annotation_or_Work_review_reuse')
   self.repository=Path(repository);self.catalog=catalog;self.transport=transport;self.fixture=bool(getattr(transport,'fixture',False));self.pricing=pricing;self.annotations=annotations or {};self.review_prompt=review_prompt
   self.bmfile=self.repository/'runs/20261012_code_pilot_bound_builder_v4_request_freeze_offline/builder_request_manifest.json';self.qmfile=self.repository/'runs/20261012_code_pilot_bound_quality_v2_request_freeze_offline/quality_request_manifest.json'
   self._documents={};self._tokens={};self._windowplans={}
@@ -249,7 +251,7 @@ class ExistingStagesBackend:
     out['records']=[]
     for formal in hydrated.formal_response['experimental_observations']:
      if window is None:continue # Legacy whole-source diagnostics stay explicit.
-     try:rebuilt=assemble_v3(formal,source_artifact=payload['source_artifact'],source_blocks={block['block_id']:text})
+     try:rebuilt=assemble_v3(formal,source_artifact=payload['source_artifact'],source_blocks={block['block_id']:text},separate_raw_values=self.machine_reviewed)
      except (ValueError,KeyError,TypeError) as error:
       out.setdefault('assembly_failures',[]).append({'observation_id':formal['observation_id'],'reason':type(error).__name__+':'+str(error)});continue
      mapped=[piece for span in formal['provenance']['evidence_spans'] for piece in mapped_evidence_segments(window,span,block=block)]

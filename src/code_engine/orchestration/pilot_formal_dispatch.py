@@ -47,7 +47,7 @@ def _l3(a,b, ga,gb):
         formal=json.loads(Path(r['core']).read_text())['ExperimentalObservationV3'];oid=formal['observation_id']
         views.append(project_observation_semantic_views(observation_id=oid,
             normalized_claim_identity=content_hash({'core':r['prepared']['experimental_core']['revision']['identity'],'gate':g}),
-            subject=g['subject_effective_canonical_id'], relation_family=g['relation_family'],
+            subject=g['subject_effective_canonical_id'], relation_family=('regulation' if r.get('machine_review_authorization') and g['relation_family'] in ('positive_regulation','negative_regulation') else g['relation_family']),
             endpoint=g['object_effective_canonical_id'],direction={1:'positive',-1:'negative'}.get(g['sign']),
             measurement_level=g.get('measurement_dimension'),compartments=[],observation_context=None))
     va,vb=views;oa,ob=va.observation_id,vb.observation_id

@@ -400,12 +400,24 @@ def build_reasoning_chain(
     if dimension:
         enriched["measurement_dimension"] = dimension
     relation = normalize_formal_relation({"relation_raw": enriched.get("relation_raw")})
-    data_only = bool(formal and (
+    from code_engine.research.machine_authority import current_authority
+    authority=current_authority()
+    machine_verified=authority is not None and authority.accepts_native(enriched)
+    data_only = bool(formal and not machine_verified and (
         not formal["eligibility"]["strict_core_eligible"]
         or experimental_admission_blocks(enriched)
         or (relation and relation.semantic_kind == "intervention_event")
     ))
-    if data_only:
+    if machine_verified:
+        from code_engine.research.machine_projection import project_reviewed_native
+        enriched.update(project_reviewed_native(enriched))
+        sem=enriched['evidence_semantics']
+        enriched.update(scientific_edge_layer=sem['retained_layer'],retained_layer=sem['retained_layer'],
+            observed_outcome_sign=sem['observed_outcome_sign'],causal_direction_provenance=sem['causal_direction_provenance'],
+            causal_direction_eligible=sem['causal_direction_eligible'],evidence_design=sem['evidence_design'],
+            intervention_target=sem['intervention_target'],intervention_type=sem['intervention_type'],
+            conflict_eligible=sem['conflict_eligible'],hypothesis_eligible=sem['hypothesis_eligible'])
+    elif data_only:
         # Consume the experiment as an outcome record. No scalar causal
         # inversion or regex interpretation may authorize this native draft.
         interventions = formal["interventions"]
@@ -697,12 +709,15 @@ def project_fulltext_run(source_run: str | Path, output_root: str | Path | None 
             and row.get("scientific_edge_layer") == "strict_causal_core"
         )
         gate = core_graph_eligibility(row)
+        from code_engine.research.machine_authority import current_authority
+        authority=current_authority()
+        machine_verified=authority is not None and authority.accepts_native(row)
         formal = row.get("formal_v3_native_payload")
         source_blocks = []
         if formal:
-            if not formal["eligibility"]["strict_core_eligible"]:
+            if not machine_verified and not formal["eligibility"]["strict_core_eligible"]:
                 source_blocks.extend(["source_formal_v3_not_strict_core_eligible", *formal["eligibility"]["exclusion_reasons"]])
-            if row.get("scientific_authorization") is False:
+            if not machine_verified and row.get("scientific_authorization") is False:
                 source_blocks.append("scientific_authorization_not_granted")
             core_audit = row.get("experimental_core_handoff_audit")
             if core_audit and core_audit["linkage"]["full_machine_reuse_linkage"].startswith("blocked_"):
@@ -710,10 +725,14 @@ def project_fulltext_run(source_run: str | Path, output_root: str | Path | None 
         if source_blocks:
             gate = {**gate, "eligible": False, "conflict_eligible": False,
                     "reasons": list(dict.fromkeys([*gate["reasons"], *source_blocks])), "reason": source_blocks[0]}
-        if formal:
+        if formal and not machine_verified:
             gate["conflict_eligible"] = bool(gate["conflict_eligible"] and formal["eligibility"]["conflict_eligible"])
         if not chain_payload["chain_complete"]:
             gate = {**gate, "eligible": False, "conflict_eligible": False, "reason": "missing_evidence_reasoning_chain", "reasons": list(dict.fromkeys([*(gate.get("reasons") or []), "missing_evidence_reasoning_chain"]))}
+        if machine_verified:
+            row['source_scientific_authorization']=row.get('scientific_authorization')
+            row['scientific_authorization']=bool(gate['eligible'])
+            row['machine_authority_scope']='system_a_authenticated_machine_review_not_human_gold'
         semantic_layer = str(row.get("scientific_edge_layer") or "causal_reviewable")
         non_core_layer = semantic_layer if semantic_layer in {
             "intervention_observation", "rescue_supported", "association", "differential_expression", "context_only", "audit_rejected",

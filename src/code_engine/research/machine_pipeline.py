@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict
 from .storage import digest
 from .machine_policy import POLICY_ID, POLICY_SHA256
 from .machine_authority import current_authority, native_binding
-from .machine_review import dual_review
+from .machine_review import dual_review,context_review_material,scientific_candidate
 from code_engine.orchestration.pilot_extraction_assets import write_asset
 
 
@@ -18,6 +18,21 @@ def evidence_for(record, endpoint):
             for s in spans]
 
 
+def validate_component_sources(envelope,evidence):
+    """A raw component value cannot acquire authority from unrelated citations."""
+    texts={e['anchor_id']:e['text'] for e in evidence}
+    # qualitative_result is a semantic description, not a verbatim raw field;
+    # its support is evaluated by the source-bounded result/causal rubric.
+    groups={'factors':('raw_text',),'measurements':('measured_entity_raw','property_or_endpoint_raw','method_raw')}
+    for group,fields in groups.items():
+        for component in envelope['ExperimentalCore'][group]:
+            refs=component['evidence_anchor_ids']
+            for field in fields:
+                value=component.get(field)
+                if value is not None and (not value or not any(value in texts.get(ref,'') for ref in (refs or texts.keys()))):
+                    raise ValueError('core_component_not_literal_source_bound:'+group+'.'+field)
+
+
 def prepare_records(records, model_call, directory):
     store=current_authority()
     if store is None: raise ValueError('system_a_review_authority_not_active')
@@ -26,32 +41,62 @@ def prepare_records(records, model_call, directory):
         oid=json.loads(Path(record['core']).read_text())['ExperimentalObservationV3']['observation_id']
         row={'observation_id':oid,'human_gold':False}
         try:
+            existing=record.get('machine_review_authorization')
+            if existing:
+                from .record_store import restore_review
+                restored=restore_review(record,store)
+                if restored is not None:
+                    rows.append(restored);continue
             binding=store.register(record)
             evidence=evidence_for(record,'observation')
+            row['review_items']=[{'kind':'core','binding':binding,'evidence':evidence,'factor_ids':[]}]
             envelope=json.loads(Path(record['core']).read_text())
+            row['review_items'][0]['candidate']=scientific_candidate({k:envelope[k] for k in ('ExperimentalObservationV3','ExperimentalCore')})
+            validate_component_sources(envelope,evidence)
             # No source extractor reasoning, annotations, confidence or B records.
             candidate={k:envelope[k] for k in ('ExperimentalObservationV3','ExperimentalCore')}
             core=dual_review('core',binding,candidate,evidence,model_call,store,record['record_key'])
             row['core_review']=core
             if core['status']=='APPROVED':
+                row['review_items']=[]
+                from .machine_links import materialize_reviewed_links
+                materialized=materialize_reviewed_links(record,core,evidence,store,Path(directory)/'reviewed_core')
+                if materialized:
+                    parent=core['authorization']
+                    record.update({k:materialized[k] for k in ('core','packet','prepared')})
+                    binding=store.register(record,reviewed_parent=parent)
+                    core['authorization']=store.from_review('core',binding,parent)
+                    core['parent_review_authorization']=parent
+                    from code_engine.orchestration.pilot_context_assets import materialize_native_context
+                    record.pop('context_asset_pin',None)
+                    materialize_native_context(record,Path(record['core']).parent)
+                    envelope=json.loads(Path(record['core']).read_text())
                 record['machine_review_authorization']=core['authorization']
                 record['prepared']['machine_review_authorization']=core['authorization']
+                from .machine_projection import project_reviewed_native
+                record['prepared']=project_reviewed_native(record['prepared'])
+                from code_engine.normalization.core_eligibility import core_graph_eligibility
+                row['core_gate']=core_graph_eligibility(record['prepared'])
                 if record.get('context_asset_pin'):
                     pin=record['context_asset_pin'];context=json.loads(Path(pin['path']).read_text())
                     from .storage import file_hash
                     if file_hash(pin['path'])!=pin['sha256']: raise ValueError('context_candidate_hash_drift')
-                    context_binding={'native':native_binding(envelope),'context_sha256':pin['sha256']}
-                    context_candidate={'fields':context['field_evidence'],'coverage':context['coverage']}
+                    context_candidate=context_review_material(context)
+                    context_binding={'native':native_binding(envelope),'context_content_sha256':digest(context_candidate)}
+                    row['review_items'].append({'kind':'context','binding':context_binding,'evidence':evidence,'factor_ids':[],'candidate':context_candidate})
                     reviewed=dual_review('context',context_binding,context_candidate,evidence,model_call,store,record['record_key'])
                     row['context_review']=reviewed
                     if reviewed['status']=='APPROVED':record['context_review_authorization']=reviewed['authorization']
+                    if reviewed['status']=='APPROVED':row['review_items']=[]
             if core['status']!='APPROVED' or row.get('context_review',{}).get('status')!='APPROVED':row['status']='PENDING_REVIEW'
-            else:row['status']='REVIEW_APPROVED_PENDING_EXISTING_CORE_GATES'
+            elif not (row.get('core_gate',{}).get('eligible') and row.get('core_gate',{}).get('conflict_eligible')):
+                row['status']='BLOCKED_EXISTING_CORE_GATES'
+            else:row['status']='AUTHORIZED_MACHINE_CORE_AND_CONTEXT_REVIEWED'
         except (ValueError,KeyError,TypeError,OSError) as error:
             row.update(status='PENDING_REVIEW',reason=str(error))
         rows.append(row)
     result={'schema_version':'system_a_machine_admission_v1','policy_sha256':POLICY_SHA256,
-            'observations':rows,'pending_review':[r for r in rows if r['status']=='PENDING_REVIEW'],
+            'observations':rows,'pending_review':[r for r in rows if r['status'] in ('PENDING_REVIEW','BLOCKED_EXISTING_CORE_GATES')],
             'system_b_decision_inputs':False,'human_gold':False}
     write_asset(Path(directory)/'machine_admission.json',result)
     return result
@@ -76,6 +121,7 @@ def _difference(a,b,q,artifacts):
     from code_engine.context_attribution.conflict_candidate.validation import validate_conflict_candidate
     from code_engine.context_attribution.context_difference.identities import context_difference_identity
     from code_engine.context_attribution.context_difference.validation import validate_context_difference
+    from code_engine.context_attribution.context_difference.models import ContextDifference
     ca,cb=[ObservationContext.model_validate_json(Path(r['observation_context_pin']['path']).read_text()) for r in (a,b)]
     candidate=dict(candidate_id=q.candidate_id,canonical_edge_identity=digest([q.proposition_core_identity_a,q.proposition_core_identity_b]),
         observation_a_id=q.observation_a_id,observation_b_id=q.observation_b_id,
@@ -103,7 +149,9 @@ def _difference(a,b,q,artifacts):
         factor_registry_identity=digest(sorted(af.keys()|bf.keys())),prompt_identity=None,factor_differences=factors,
         provenance={'source_contexts_read_only':True},validator_version='context_difference_validator_v1',validation_status='validated')
     payload['context_difference_identity']=context_difference_identity(payload)
-    difference,errors=validate_context_difference(payload,candidate=candidate,context_a=ca,context_b=cb,known_factor_ids=set(af)|set(bf))
+    difference=ContextDifference.model_validate(payload)
+    difference=difference.model_copy(update={'context_difference_identity':context_difference_identity(difference.model_dump(mode='json'))})
+    difference,errors=validate_context_difference(difference,candidate=candidate,context_a=ca,context_b=cb,known_factor_ids=set(af)|set(bf))
     if errors:raise ValueError(errors)
     binding=dict(context_difference_identity=difference.context_difference_identity,qualification_identity=q.qualification_identity,
         claim_alignment_identity=q.claim_alignment_v2_identity,contradiction_signal_identity=q.contradiction_signal_v2_identity,
@@ -174,18 +222,36 @@ def dispatch_machine(request,comparison,records,model_call,directory):
             'formal_conflict_confirmed':False,'status':'PENDING_REVIEW','human_gold':False,'namespace':store.namespace}
         try:
             if row['L3']['diagnosis']!='ELIGIBLE_AND_EXECUTED':
+                artifacts=row['L3'].get('artifacts',{})
+                if row['L2_5']['diagnosis']=='ELIGIBLE_AND_EXECUTED' and artifacts.get('alignment',{}).get('alignment_status')=='aligned':
+                    from code_engine.normalization.core_eligibility import core_graph_eligibility
+                    a,b=[lookup[k] for k in row['proposition_keys']]
+                    ga,gb=[core_graph_eligibility(r['prepared']) for r in (a,b)]
+                    if all(g['eligible'] and g['conflict_eligible'] for g in (ga,gb)) and ga['sign']==gb['sign'] and ga['sign'] in (-1,1):
+                        decision.update(status='NO_DIRECTIONAL_CONTRADICTION',publication_key=digest([
+                            sorted(r['source']['identity']['pmcid'] for r in (a,b)),ga['subject_effective_canonical_id'],
+                            'regulation',ga['object_effective_canonical_id']]),qualification=artifacts['qualification'],
+                            source_bindings=[store.bindings[k] for k in row['proposition_keys']],context_difference=None,
+                            pair_review={'reviews':[]},hypotheses=[],caveats=[],
+                            limitation='No directional opposition in this bounded pair; quantitative equivalence or absence of all conflicts is not established.')
+                        decision['authorization']=store.from_review('decision',{'decision_sha256':digest(decision)},a['machine_review_authorization'])
+                        row['L3']=diagnostic('ELIGIBLE_AND_EXECUTED',[],artifacts=artifacts)
+                        row['L4']=diagnostic('NOT_EVALUABLE',['no_directional_contradiction_for_this_pair'])
+                        decisions.append(decision);continue
                 decision['blockers']=row['L3']['blockers'];decisions.append(decision);continue
             artifacts=row['L3']['artifacts'];q=ConflictCandidateQualificationV1.model_validate(artifacts['qualification'])
             a,b=[lookup[k] for k in row['proposition_keys']]
             from code_engine.normalization.core_eligibility import core_graph_eligibility
             gate=core_graph_eligibility(a['prepared'])
             decision['publication_key']=digest([sorted(str(r['source']['identity']['pmcid']) for r in (a,b)),
-                gate['subject_effective_canonical_id'],gate['relation_family'],gate['object_effective_canonical_id']])
+                gate['subject_effective_canonical_id'],'regulation' if gate['relation_family'] in ('positive_regulation','negative_regulation') else gate['relation_family'],gate['object_effective_canonical_id']])
             entry=authorize_entry(qualification=q,authority=build_authority_sidecar(q),endpoint_a=context_endpoint(a,q,'a'),
                 endpoint_b=context_endpoint(b,q,'b'),policy_identity=POLICY_SHA256)
             if entry.entry_status!='ready':
                 decision['blockers']=[entry.primary_block_reason];decisions.append(decision);continue
             difference,binding=_difference(a,b,q,artifacts)
+            if any(f.claim_a_value is None or f.claim_b_value is None for f in difference.factor_differences):
+                raise ValueError('required_factor_source_value_missing; correct bound evidence in a new revision')
             evidence=evidence_for(a,'a')+evidence_for(b,'b')
             candidate={'qualification':q.model_dump(mode='json'),'context_difference':difference.model_dump(mode='json'),
                 'observations':[json.loads(Path(r['core']).read_text())['ExperimentalObservationV3'] for r in (a,b)]}
@@ -195,34 +261,64 @@ def dispatch_machine(request,comparison,records,model_call,directory):
             model_binding={'qualification_identity':q.qualification_identity,'difference_sha256':pair_binding['difference_sha256'],
                 'sources':[{k:v for k,v in s.items() if k!='pins'} for s in pair_binding['source_bindings']]}
             factor_ids=[f.factor_id for f in difference.factor_differences]
+            review_item={'kind':'pair','binding':model_binding,'evidence':evidence,'factor_ids':factor_ids,'candidate':scientific_candidate(candidate)}
+            decision['review_items']=[review_item]
             review=dual_review('pair',model_binding,candidate,evidence,model_call,store,digest(row['pair_id'])[:20],factor_ids=factor_ids)
             decision.update(pair_review=review,qualification=q.model_dump(mode='json'),entry=entry.model_dump(mode='json'),
                 context_difference=difference.model_dump(mode='json'),difference_binding=binding.model_dump(mode='json'),
                 source_bindings=pair_binding['source_bindings'])
             if review['status']=='APPROVED':
+                decision['review_items']=[]
                 decision.update(attributions=_attributions(difference,binding,review),status=attribution_outcome(review['reviews'],factor_ids))
+                whole_pair={c['name']:c['status'] for c in review['reviews'][0]['criteria']}
+                if any(whole_pair[n]!='PASS' for n in ('direct_comparability','joint_factor_interactions')):
+                    decision['status']='NOT_SUFFICIENTLY_COMPARABLE'
+                if decision['status']=='FORMAL_CONFLICT_CONFIRMED' and not all(store.has_machine_consensus(pin) for pin in (
+                        a['machine_review_authorization'],b['machine_review_authorization'],
+                        a['context_review_authorization'],b['context_review_authorization'],review['authorization'])):
+                    decision.update(status='PENDING_REVIEW',review_items=[review_item],
+                        blockers=['automatic_publication_requires_dual_machine_reviews_for_core_context_and_pair'])
                 decision['formal_conflict_confirmed']=decision['status']=='FORMAL_CONFLICT_CONFIRMED'
                 decision['caveats']=sorted({f['caveat'] for v in review['reviews'] for f in v['factors'] if f['severity']=='minor' and f['caveat']})
-                row['L4']=diagnostic('ELIGIBLE_AND_EXECUTED',[],artifacts={'decision_status':decision['status'],'review':review['authorization']})
+                row['L4']=diagnostic('BLOCKED_AUTHORIZATION' if decision['status']=='PENDING_REVIEW' else 'ELIGIBLE_AND_EXECUTED',
+                    decision.get('blockers',[]),artifacts={'decision_status':decision['status'],'review':review['authorization']})
             else:
                 decision['status']='PENDING_REVIEW';row['L4']=diagnostic('BLOCKED_AUTHORIZATION',['dual_pair_review_not_approved'])
-            decision['hypotheses']=[{'hypothesis_id':'hypothesis:'+digest([row['pair_id'],POLICY_SHA256]),
-                'status':'UNVALIDATED_HYPOTHESIS','basis':'machine_reviewed_formal_conflict',
-                'pair_id':row['pair_id'],'validation_requirements':['independent_experimental_validation'],
-                'caveats':decision.get('caveats',[])}] if decision['formal_conflict_confirmed'] else []
+            decision['hypotheses']=[]
+            if decision['formal_conflict_confirmed']:
+                from code_engine.hypothesis.validation_requirements import build_validation_requirements_for_hypothesis
+                from code_engine.hypothesis.hyperedge_builder import build_hypothesis_hyperedge
+                from code_engine.hypothesis.reasoning import build_reasoning_record
+                h={'hypothesis_id':'hypothesis:'+digest([row['pair_id'],POLICY_SHA256]),
+                    'hypothesis_type':'mechanism_conflict_hypothesis','source_mode':'system_a_machine_review',
+                    'source_scope':'full_text','evidence_tier':'fulltext_evidence',
+                    'subject_canonical_id':gate['subject_effective_canonical_id'],'object_canonical_id':gate['object_effective_canonical_id'],
+                    'hypothesis_text':'The source-bounded directional disagreement warrants testing an unmeasured condition or alternative mechanism; neither is established here.',
+                    'linked_conflict_candidate_ids':[row['pair_id']],'linked_observation_ids':row['proposition_keys'],
+                    'linked_paper_ids':[r['source']['identity']['pmcid'] for r in (a,b)],
+                    'linked_evidence_ids':[e['review_evidence_id'] for e in evidence],
+                    'tradeoffs_or_limitations':decision.get('caveats',[]),
+                    'coverage_status':'unresolved_no_coverage','requires_external_validation':True}
+                requirements=build_validation_requirements_for_hypothesis(h)
+                h['validation_requirements']=[r['requirement_type'] for r in requirements]
+                hyperedge=build_hypothesis_hyperedge(h,seed_query=request.get('question',''))
+                decision['hypotheses']=[{**hyperedge.model_dump(mode='json'),'status':'UNVALIDATED_HYPOTHESIS',
+                    'basis':'machine_reviewed_formal_conflict','pair_id':row['pair_id'],
+                    'validation_requirement_records':requirements,'caveats':decision.get('caveats',[]),
+                    'reasoning':build_reasoning_record(hyperedge).model_dump(mode='json')}]
             # The final deterministic result is separately authenticated. Callers
             # cannot change a classification while reusing a pair-review receipt.
-            auth_payload=json.loads(Path(review['authorization']['path']).read_text())
-            decision['authorization']=store.issue('decision',{'decision_sha256':digest(decision)},auth_payload['lanes'],'approved')
+            decision['authorization']=store.from_review('decision',{'decision_sha256':digest(decision)},review['authorization'])
         except (ValueError,KeyError,TypeError,OSError) as error:
             decision.update(status='PENDING_REVIEW',formal_conflict_confirmed=False,reason=str(error))
             row['L4']=diagnostic('BLOCKED_MISSING_EVIDENCE',[str(error)])
         decisions.append(decision)
-    items=[r['L4'] for r in result['pairs']]
-    if items:
+    for stage in ('L3','L4'):
+        items=[r[stage] for r in result['pairs']]
+        if not items:continue
         priorities=('EXECUTION_FAILED','BLOCKED_AUTHORIZATION','BLOCKED_MISSING_EVIDENCE','BLOCKED_SCIENTIFIC_QUALIFICATION','NOT_EVALUABLE','ELIGIBLE_AND_EXECUTED')
         state=next(s for s in priorities if any(i['diagnosis']==s for i in items))
-        result['stages']['L4']={**diagnostic(state,list(dict.fromkeys(b for i in items for b in i['blockers']))),
+        result['stages'][stage]={**diagnostic(state,list(dict.fromkeys(b for i in items for b in i['blockers']))),
             'pair_count':len(items),'executed_pair_count':sum(i['diagnosis']=='ELIGIBLE_AND_EXECUTED' for i in items)}
     result.update(schema_version='system_a_machine_dispatch_v1',decisions=decisions,
         production_formal_verifier=POLICY_ID,available_final_adjudicator_scope='system_a_dual_machine_policy',

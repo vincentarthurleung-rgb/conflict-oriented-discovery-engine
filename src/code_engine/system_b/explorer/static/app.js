@@ -507,3 +507,22 @@ openAdjudicationItem=async function(projectId,itemId){
 if(typeof REVIEW_ITEM_LABELS!=='undefined')REVIEW_ITEM_LABELS.ai_provisional_case_review='科学案例评审';
 
 if(typeof REVIEW_ITEM_LABELS!=='undefined')REVIEW_ITEM_LABELS.ai_provisional_pair_review='论文对逐字段评审';
+
+const systemAMachineOriginalConflicts=conflicts;
+conflicts=async function(){
+ await systemAMachineOriginalConflicts();
+ if(['reviewer','adjudicator'].includes(atlasSession.role))return;
+ let snapshot;
+ try{snapshot=await api('/api/system-a-machine-results')}catch(error){if(error.status===403)return;throw error}
+ const section=document.createElement('section');section.className='card';
+ const heading=document.createElement('h2');heading.textContent='系统 A 已发布冲突';section.append(heading);
+ const note=document.createElement('p');note.textContent='按系统 A 双路机器审核规则发布；系统 B 的质量审核与统计不改变这些结论。';section.append(note);
+ if(!snapshot.items.length){const empty=document.createElement('p');empty.textContent='当前没有有效的已发布冲突。';section.append(empty)}
+ for(const row of snapshot.items){
+  const details=document.createElement('details'),summary=document.createElement('summary'),pre=document.createElement('pre');
+  summary.textContent=row.case_id+' · '+row.pair_id;
+  pre.textContent=JSON.stringify({status:row.status,caveats:row.caveats,evidence:row.decision.context_difference,review:row.decision.pair_review},null,2);
+  pre.style.whiteSpace='pre-wrap';details.append(summary,pre);section.append(details);
+ }
+ W.append(section);
+};

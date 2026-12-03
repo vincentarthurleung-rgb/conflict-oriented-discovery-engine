@@ -124,7 +124,7 @@ def coverage(plan,states):
  for region in plan['regions']:
   item={**region,'stages':{}}
   for stage in ('builder_v4','quality_v2','experimental_v3_core'):
-   ranges=sorted((f['source_char_start'],f['source_char_end']) for w in plan['windows'] for f in w.get('fragments',[w]) if f['region_id']==region['region_id'] and states.get(w['window_id'],{}).get(stage,{}).get('status') in (('processed','not_applicable') if stage=='quality_v2' else ('processed',)))
+   ranges=sorted((f['source_char_start'],f['source_char_end']) for w in plan['windows'] for f in w.get('fragments',[w]) if f['region_id']==region['region_id'] and states.get(w['window_id'],{}).get(stage,{}).get('status') in (('processed','not_applicable') if stage in ('quality_v2','experimental_v3_core') else ('processed',)))
    cursor=0;missing=[]
    for a,b in ranges:
     if a>cursor:missing.append([cursor,a])

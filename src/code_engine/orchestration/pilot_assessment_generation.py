@@ -155,6 +155,10 @@ def generate_comparison(request, ledger, records):
     mapping = dict(biological_entity='entity', intervention='factor', contrast='focal_contrast', endpoint='endpoint',
                    assay='assay', system='system', conditions='shared_conditions')
     cross_paper=((a,b) for a,b in combinations(props,2) if publication_identity_distinct(byid[a['key']]['source_identity'],byid[b['key']]['source_identity']) is True)
+    allowed_pairs = request.get('comparison_pair_keys')
+    if allowed_pairs is not None:
+        allowed_pairs = {tuple(sorted(pair)) for pair in allowed_pairs}
+        cross_paper = ((a,b) for a,b in cross_paper if tuple(sorted((a['key'],b['key']))) in allowed_pairs)
     for a,b in islice(cross_paper, request.get('max_pairs')):
         axes = []
         for axis in AXES:

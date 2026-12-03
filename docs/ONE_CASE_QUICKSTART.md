@@ -1,5 +1,24 @@
 # 单 Case 最少操作手册
 
+## 2026-12-01 当前全量入口
+
+新任务默认 `exhaustive` + `machine-reviewed-v1`，不再使用 499 篇下载、20 篇深处理、100 对比较的选择截断。论文与窗口进入持久化队列，跨批次全局生成科学命题候选，保持 V3、A 双路审核及原门控。具体命令、预算和恢复语义见 [全量文献模式](EXHAUSTIVE_RESEARCH_MODE_20261201.md)。
+
+历史请求继续 bounded；显式旧容量参数也进入 bounded 兼容路径。下面按日期保留的旧开发合同、容量和历史验收文字不能作为新全量模式的当前状态。执行完成、科学准入、正式发布分别报告。新槲皮素自然语言任务须单独批准新预算，旧 20 美元验收账本保持封存。
+
+## 2026-11-30 系统 A 双路机器审核与自动发布
+
+新模式按 `docs/contracts/system_a_machine_review_policy_v1.md` 执行。System B 只做数据质量审核、统计和只读展示，不参与 A 的科学决策。
+
+- 新 `configure` 增加 `--scientific-policy machine-dual-review-v1`，然后按现有流程对完整新配置授权；`run` 增加 `--execution-profile machine-reviewed-v1`。默认 V3 不变，V2 仍由 `--enable-joint-extraction-v2-candidate` 单独启用。
+- A 的待审项使用 `a-review-queue --case-id CASE` 查看。`a-submit-review --case-id CASE --review-file FILE --reviewer-id ID` 接收 `queue_item_id` 与完整 `review`，包括所需 criteria、factors、引用和 overall。只有本地 A 操作者的版本绑定记录可恢复，B 的备注/Gold 不能代替。之后使用原 `resume` 创建新运行。
+- `a-results --case-id CASE` 重验并输出有效结果；`--offline` 使用隔离测试命名空间。正式输出在 `research_runs/CASE/machine_results/atlas_snapshot.json`，历史在 `results.sqlite`。签发密钥位于 Case 的私有 `.machine_authority`，不得复制到报告或 B。
+- Atlas 的冲突页通过只读 `/api/system-a-machine-results` 展示结果与限定，默认读取仓库 `research_runs`；自定义运行根目录时设置 `SYSTEM_A_RESEARCH_ROOT`。盲审角色不能读取该新增结果接口。
+- 有界真实验证命令为 `accept-machine --case-id CASE --execution-config CONFIG --source-manifest MANIFEST --api --network`。manifest 的 scope 固定为 `BOUNDED_SYSTEM_A_DEVELOPMENT_ACCEPTANCE`，包含 question、scientific_scope 和两项 sources（identity、article_path、source_sha256、window_id）。只验证明确窗口，不能算全文或完整科研验收。费用与正常 run 共用该 Case 的 `costs.sqlite`，不得通过新 Case 重置本次授权额度。
+- 有界验收恢复应重复相同的 `accept-machine` 命令与固定 manifest，复用同一账本及精确响应缓存；通用 `resume` 不会把该工作流误当作新的检索研究执行。普通研究运行仍使用 `resume`。
+
+本次真实 V3 / V2 验收、费用和仍未覆盖的正式科研路径见 [实现与验收报告](SYSTEM_A_MACHINE_IMPLEMENTATION_REPORT_20261130.md)。以下章节保留前序开发模式与历史操作说明；其中“尚未真实 smoke”“未配置科学 verifier”不代表新机器模式的当前实现状态。
+
 ## 2026-11-30 提取资产与 V2 候选路径
 
 统一研究入口继续默认使用 Experimental V3。新运行自动留存提取源窗口、请求、解析前的原始响应字节、解析候选、字段证据、覆盖台账和按源窗口去重的补提取需求。补提取需求只供审阅，不自动发送请求。旧缓存仅有 JSON 对象时，明确标记为重建快照，不补造原始字节来源。

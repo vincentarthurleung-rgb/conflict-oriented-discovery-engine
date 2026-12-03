@@ -54,11 +54,21 @@ def assess_discovery_queries(queries:list[LiteratureSearchQuery], *, intended_co
 
 
 def build_neutral_discovery_plan(plan:LiteratureSearchPlan, *, query:str, semantic_intake:dict[str,Any],
-                                 semantic_search_intent:dict[str,Any], max_results:int=60)->tuple[LiteratureSearchPlan,dict[str,Any],dict[str,Any]]:
+                                 semantic_search_intent:dict[str,Any], max_results:int=60,
+                                 preserve_primary_scope:bool=False)->tuple[LiteratureSearchPlan,dict[str,Any],dict[str,Any]]:
     intent=semantic_intake.get("research_intent") or {}; original=plan.seed_triple or {}
     subject=(intent.get("primary_entities") or [_entity_name(original,"subject")])[0]
     diseases=list(intent.get("disease_or_condition") or [])
     broad_object=diseases[0] if diseases else _entity_name(original,"object") or "biological response"
+    if preserve_primary_scope:
+        # Exhaustive recall must retain the user's primary research entities.
+        # Disease background and dose/time/method suggestions cannot replace
+        # them or become mandatory restrictions on the broad acquisition query.
+        primary=_unique(intent.get('primary_entities') or [])
+        if len(primary)<2:
+            primary=_unique([_entity_name(original,'subject'),_entity_name(original,'object')])
+        if len(primary)<2:raise ValueError('exhaustive_primary_scope_entities_missing')
+        subject=primary[0];broad_object=_entity_name(original,'object') or primary[1]
     contexts=_neutral_context_terms(semantic_intake,query); safe_contexts=_query_safe_terms(contexts,subject,broad_object)
     relation="has_context_dependent_role_in" if CONTRAST_PATTERN.search(query) else "involved_in"
     original_subject=original.get("subject") if isinstance(original.get("subject"),dict) else {}
@@ -76,6 +86,39 @@ def build_neutral_discovery_plan(plan:LiteratureSearchPlan, *, query:str, semant
                 ("mechanism_context",f"{subject} molecular mechanism {broad_object}"),
                 ("context_coverage",coverage),
                 ("optional_conflict_hint",f"{subject} context dependent role {broad_object}")]
+    if preserve_primary_scope:
+        def fields(term):
+            term=term.replace('"','').strip()
+            return f'("{term}"[Title/Abstract] OR "{term}"[MeSH Terms])'
+        # Aliases are taken only from this task's model-generated seed, never
+        # a reference corpus, paper list or topic-specific lookup table.
+        semantic_seed=semantic_search_intent.get('seed_triple') or {}
+        clauses=[]
+        for term in primary:
+            aliases=[term]
+            for role in ('subject','object'):
+                entity=semantic_seed.get(role) or {}
+                if not isinstance(entity,dict):continue
+                names=[entity.get('name',''),*entity.get('aliases',[])]
+                if any(term.casefold()==str(n).casefold() for n in names):
+                    aliases.extend(names)
+                    # Search spelling variants do not confer canonical entity
+                    # identity. Preserve cell-line separators and the generic
+                    # indexing suffix so quoted field searches retain recall.
+                    for name in names:
+                        spaced=' '.join(re.sub(r'[-_\u2010-\u2015]',' ',str(name)).split())
+                        aliases.append(spaced)
+                        if entity.get('type') in ('cell_line','cell line'):
+                            base=re.sub(r'\s+(?:cell line|cells?)$','',spaced,flags=re.I)
+                            if base:aliases.append(base+' Cells')
+            clauses.append('('+' OR '.join(fields(a) for a in _unique(aliases))+')')
+        core=' AND '.join(clauses)
+        outcomes=_unique(intent.get('outcome_entities') or [])
+        candidates=[('entity_pair_core',core)]
+        # Supplemental queries improve indexing coverage; the unrestricted
+        # primary-entity query remains present regardless of their results.
+        candidates.extend((group,core+' AND '+fields(term)) for group,term in
+                          zip(('endpoint_coverage','context_coverage'),outcomes[:2]))
     queries=[]
     for group,text in candidates:
         text=" ".join(text.split())
@@ -98,6 +141,10 @@ def build_neutral_discovery_plan(plan:LiteratureSearchPlan, *, query:str, semant
     directional=sorted(set(x.casefold() for x in DIRECTIONAL_PATTERN.findall(query)))
     groups=_unique([q.query_group for q in queries])
     quality=assess_discovery_queries(queries,intended_context_terms=contexts,directional_terms_observed=directional)
+    if preserve_primary_scope:
+        quality.update(discovery_query_balance_valid=bool(queries) and quality['directional_query_fraction']==0,
+                       one_sided_retrieval_risk='low',coverage_plan_contract='primary-scope-v2',
+                       required_primary_entities=primary,broad_primary_query_present=bool(queries))
     search_intent={**semantic_search_intent,"seed_triple":neutral_seed,"neutral_seed_triple":neutral_seed,
         "directional_terms_observed":directional,"context_terms":contexts,"query_groups":{
             group:[{"query":q.query_string,"purpose":group,"allowed_for_l1_acquisition":True,

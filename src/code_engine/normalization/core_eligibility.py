@@ -34,6 +34,11 @@ def _endpoint_reason(endpoint: dict[str, Any], role: str) -> str | None:
 
 
 def core_graph_eligibility(observation: dict[str, Any]) -> dict[str, Any]:
+    from code_engine.research.machine_authority import current_authority
+    authority=current_authority()
+    if authority is not None and authority.accepts_native(observation):
+        from code_engine.research.machine_projection import project_reviewed_native
+        observation=project_reviewed_native(observation)
     subject = resolve_graph_endpoint(observation, "subject")
     obj = resolve_graph_endpoint(observation, "object")
     sem_payload = observation.get("evidence_semantics")

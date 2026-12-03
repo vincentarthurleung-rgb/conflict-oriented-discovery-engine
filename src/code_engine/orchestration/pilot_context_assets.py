@@ -166,7 +166,8 @@ def materialize_authorized_context(record, semantic_view, directory):
     core = semantic_view.proposition_core_view
     from code_engine.research.machine_authority import current_authority, native_binding
     authority = current_authority()
-    context_binding = {'native':native_binding(json.loads(Path(record['core']).read_text())), 'context_sha256':pin['sha256']}
+    from code_engine.research.machine_review import context_review_material
+    context_binding = {'native':native_binding(json.loads(Path(record['core']).read_text())), 'context_content_sha256':content_hash(context_review_material(bundle))}
     authorized = authority is not None and authority.verify(record.get('context_review_authorization') or {},kind='context',binding=context_binding)
     payload = dict(schema_version="observation_context_v1", observation_id=formal["observation_id"],
         normalized_claim_identity=core.normalized_claim_identity,
@@ -182,6 +183,8 @@ def materialize_authorized_context(record, semantic_view, directory):
         validator_version="observation_context_validator_v1", validation_status="validated" if authorized else "rejected")
     payload["observation_context_identity"] = observation_context_identity(payload)
     context = adapt_validated_observation_context(payload)
+    # Identity includes defaults in the owner model, including fact provenance.
+    context=context.model_copy(update={'observation_context_identity':observation_context_identity(context.model_dump(mode='json'))})
     context, errors = validate_observation_context(context)
     if authorized and not errors:
         result_pin=write_asset(Path(directory)/'observation_context.json',context.model_dump(mode='json'))

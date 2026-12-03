@@ -104,7 +104,8 @@ def generate_case_package(*, case_id: str, query: str, case_type: str = "conflic
                           overwrite_configs: bool = False, repository_root: str | Path = ".",
                           llm_client: Any | None = None, allow_degraded_intake: bool = False,
                           seed_confidence_threshold: float = 0.6,
-                          allow_narrow_discovery_plan: bool = False) -> dict[str, Any]:
+                          allow_narrow_discovery_plan: bool = False,
+                          preserve_primary_scope: bool = False) -> dict[str, Any]:
     root = Path(repository_root)
     output = root / Path(output_root) / case_id
     if output.exists() and any(output.iterdir()) and not overwrite_generated:
@@ -141,7 +142,8 @@ def generate_case_package(*, case_id: str, query: str, case_type: str = "conflic
         if case_type=="conflict_enriched":
             from code_engine.search.discovery_planning import build_neutral_discovery_plan
             plan,semantic_search_intent,discovery_quality=build_neutral_discovery_plan(plan,query=query,
-                semantic_intake=semantic,semantic_search_intent=semantic_search_intent,max_results=60)
+                semantic_intake=semantic,semantic_search_intent=semantic_search_intent,max_results=60,
+                preserve_primary_scope=preserve_primary_scope)
             _write(work/"artifacts/semantic_search_intent.json",semantic_search_intent)
             guard={**json.loads((work/"artifacts/search_query_guard_report.json").read_text(encoding="utf-8")),
                 "neutral_discovery_replanned":True,"allowed_l1_acquisition_queries":len(plan.pubmed_queries)}

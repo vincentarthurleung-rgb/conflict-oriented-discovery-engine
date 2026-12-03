@@ -41,7 +41,8 @@ class ResearchRunner:
         try:
             result = generate_case_package(case_id=req["case_id"], query=req["query"],
                 repository_root=Path(__file__).resolve().parents[3], output_root=path / "plan",
-                api=client is not None, network=False, llm_client=client)
+                api=client is not None, network=False, llm_client=client,
+                preserve_primary_scope=req['controls'].get('coverage_mode')=='exhaustive')
             atomic(path / "plan_result.json", result)
             output = path / "plan" / req["case_id"]
             atomic(path / "plan_bindings.json", {p.name: file_hash(p) for p in output.iterdir() if p.is_file()})
@@ -84,16 +85,23 @@ class ResearchRunner:
             blockers.append("FROZEN_ACQUISITION_TRANSPORT_RUNTIME_MISMATCH")
         # Read actual stage diagnostics when available. Readiness itself never
         # evaluates a pair or creates a scientific authorization.
-        scientific = {"status":"NOT_EVALUATED", "native_review_verifier":"NOT_CONFIGURED"}
+        machine=c.get('execution_profile')=='machine-reviewed-v1'
+        scientific = {"status":"NOT_EVALUATED", "native_review_verifier":"machine-dual-review-v1" if machine else "NOT_CONFIGURED"}
         package_path=path/'scientific_package.json'
         if package_path.is_file():
             package=json.loads(package_path.read_text())
             scientific["stages"]=package.get('run_manifest',{}).get('formal_dispatch_summary',{})
             if scientific["stages"]: scientific["status"]="DIAGNOSTICS_AVAILABLE"
+        active_results=0
+        snapshot_path=self.store.case/'machine_results/atlas_snapshot.json'
+        if machine and snapshot_path.exists() and not c['offline']:
+            from .machine_authority import runtime_fingerprint
+            snapshot=json.loads(snapshot_path.read_text())
+            if snapshot.get('runtime_sha256')==runtime_fingerprint():active_results=len(snapshot.get('formal_conflicts',[]))
         return {"status": "READY_FOR_AUTHORIZED_ATTEMPT" if not blockers else "BLOCKED",
                 "blockers": blockers, "dependencies": dependencies(), "network_probes": 0, "model_sends": 0,
                 "formal_L3_L4": scientific,
-                "production_activation": False}
+                "production_activation": active_results>0,'recorded_active_formal_conflicts':active_results}
 
     def execute(self, path, *, planning_only=False):
         req = self.request(path); controls = req["controls"]
@@ -121,6 +129,11 @@ class ResearchRunner:
             except (BudgetStop, OSError, ValueError, KeyError) as error:
                 RunStore.event(path, "authorization", "AUTHORIZATION_REQUIRED", reason=str(error))
                 return self.seal(path)
+            task=budget.config.get('task_binding')
+            if task and (task.get('query_sha256')!=digest(req['query']) or task.get('coverage_mode')!=controls.get('coverage_mode')
+                    or task.get('execution_profile')!=controls.get('execution_profile')):
+                RunStore.event(path,'authorization','BLOCKED',reason='approved_task_query_or_execution_contract_mismatch')
+                return self.seal(path,budget=budget)
             try:
                 from code_engine.acquisition.prospective_transport import client_identity
                 client_identity()
@@ -130,6 +143,13 @@ class ResearchRunner:
             cont = lambda: not (path / "cancel.request.json").exists()
             try:
                 transport = get_transport(recording, offline=controls["offline"], authorized=True)
+                if controls.get('execution_profile')=='machine-reviewed-v1':
+                    from .machine_policy import validate_policy
+                    validate_policy(budget.config)
+                if controls.get('coverage_mode')=='exhaustive' and not controls['offline']:
+                    from .provider_preflight import check
+                    check(budget.config,path)
+                    RunStore.event(path,'provider_preflight','COMPLETED',reason='Unpaid current model, credential and price checks before any paid reservation',outputs=[path/'provider_preflight.json'])
                 result = self.plan(path, client=PlannerClient(budget, transport, self.store.case / "planner_requests", cont))
                 # A swallowed planner error/unknown send cannot turn into acquisition.
                 snapshot = budget.snapshot(req["case_id"])
@@ -152,6 +172,9 @@ class ResearchRunner:
                     "scope": {"review_scope": "DEVELOPMENT_RESEARCH_RUN"}, "paper_count_limit": None,
                     "queries": queries, "inclusion_criteria": ["Frozen direction-neutral query candidate; source-bound applicability remains required"],
                     "exclusion_criteria": ["Existing correction, OA/license, source identity and body integrity gates"]}
+                if controls.get("coverage_mode")=="exhaustive":
+                    frozen["metadata_contract"]="pubmed_primary_identifiers_v2"
+                    frozen['coverage_plan_contract']=result.get('coverage_plan_contract')
                 atomic(path / "acquisition_plan.json", frozen)
                 from .adapters import make_catalog, execute_modern, frozen_scientific_inputs
                 frozen_inputs = frozen_scientific_inputs(path, req)
@@ -177,6 +200,10 @@ class ResearchRunner:
                     status = {'executed':'COMPLETED','failed':'FAILED','blocked':'BLOCKED','skipped':'NOT_EXECUTED'}[outcome['stage_status']]
                     RunStore.event(path, 'eligible_'+level, status, reason=outcome['diagnosis'], inputs=outcome)
                 all_executed = bool(formal) and all(formal.get(k,{}).get('diagnosis')=='ELIGIBLE_AND_EXECUTED' for k in ('L2_5','L3','L4'))
+                if controls.get('execution_profile')=='machine-reviewed-v1':
+                    all_executed=package['terminal_state'] in ('MACHINE_FORMAL_CONFLICT_PUBLISHED','MACHINE_REVIEWED_NO_FORMAL_CONFLICT')
+                if controls.get('coverage_mode')=='exhaustive':
+                    all_executed=package['terminal_state']=='EXHAUSTIVE_PROCESSING_COMPLETED'
                 RunStore.event(path, "execution", "CANCELLED" if not cont() else "COMPLETED" if all_executed else "PARTIAL_WITH_BLOCKERS",
                                reason=package["terminal_state"] + ":" + package["reason"], outputs=[path / "scientific_package.json"])
                 return self.seal(path, budget=budget, downloads=ledger.snapshot())
@@ -187,6 +214,13 @@ class ResearchRunner:
                 return self.seal(path, budget=budget)
 
     def report(self, path):
+        req=self.request(path)
+        if req['controls'].get('source_manifest_sha256'):
+            artifact=path/'acceptance_report.json'
+            stage=json.loads((path/'state.json').read_text())['stages'].get('bounded_acceptance',{})
+            if stage.get('outputs',{}).get('acceptance_report.json')!=file_hash(artifact):
+                raise ValueError('bounded_acceptance_report_hash_drift')
+            return json.loads(artifact.read_text())
         if (path / "report.json").is_file():
             if (path / "sealed.json").is_file():
                 seal = json.loads((path / "sealed.json").read_text())
@@ -198,19 +232,29 @@ class ResearchRunner:
     def build_report(self, path, budget=None, downloads=None):
         req = self.request(path); state = json.loads((path / "state.json").read_text())
         artifacts = []
+        is_exhaustive=req["controls"].get("coverage_mode")=="exhaustive"
         for p in sorted(path.rglob("*")):
             if p.is_file() and p.suffix in (".json", ".jsonl", ".txt", ".md") and p.name not in ("report.json", "report.md", "sealed.json"):
                 artifacts.append({"path": str(p.relative_to(path)), "sha256": file_hash(p),
-                                  "utf8": p.read_bytes().decode("utf-8")})
+                                  **({"utf8": p.read_bytes().decode("utf-8")} if not is_exhaustive or p.stat().st_size<=262144 else {"size_bytes":p.stat().st_size,"content_external":True})})
         from .reporting import evidence_inventory
-        inventory = evidence_inventory(artifacts)
-        return {**AUTHORITY, "schema_version": "development_research_report_v1",
+        inventory = evidence_inventory([a for a in artifacts if "utf8" in a])
+        machine=req['controls'].get('execution_profile')=='machine-reviewed-v1'
+        package=json.loads((path/'scientific_package.json').read_text()) if (path/'scientific_package.json').exists() else {}
+        publication=package.get('run_manifest',{}).get('machine_publication_summary')
+        machine_authority={'scope':'MACHINE_REVIEWED_RESEARCH_RUN','assessment_kind':'SYSTEM_A_DUAL_MACHINE_REVIEW',
+            'scientific_authorization':bool(publication and not publication['fixture_namespace'] and publication['formal_conflicts']),
+            'human_gold':False,'trusted_grounding':False,'system_b_decision_inputs':False} if machine else AUTHORITY
+        return {**machine_authority, "schema_version": "machine_research_report_v1" if machine else "development_research_report_v1",
                 "case_id": req["case_id"], "run_id": req["run_id"], "question": req["query"],
                 "status": state["status"], "stages": state["stages"], "controls": req["controls"],
                 "execution_mode": "OFFLINE_TRANSPORT_REPLAY" if req["controls"].get("offline_recording") else
                                   "OFFLINE_NOT_EXECUTED" if req["controls"]["offline"] else "GUARDED_LIVE_ATTEMPT",
                 "downloads": downloads, "costs": budget.snapshot(req["case_id"]) if budget else None,
-                "evidence_inventory": inventory, "artifacts": artifacts, "conclusion": "No formal scientific conclusion is authorized. Inspect evidence and recorded blockers.",
+                "evidence_inventory": inventory, "artifacts": artifacts,
+                'machine_publication':publication,
+                'exhaustive':package.get("run_manifest") if is_exhaustive else None,
+                "conclusion": ('System A machine-review policy outcomes; inspect decisions, evidence and caveats. Human Gold is not granted.' if machine else "No formal scientific conclusion is authorized. Inspect evidence and recorded blockers."),
                 "readiness": self.readiness(path), "atlas_activation": False}
 
     def seal(self, path, budget=None, downloads=None):
@@ -219,14 +263,20 @@ class ResearchRunner:
         (path / "report.md").write_text("# C.O.D.E. Development Research Run\n\n" + req_text(report), encoding="utf-8")
         atomic(path / "sealed.json", {"report_sha256": file_hash(path / "report.json"),
                                     "state_sha256": file_hash(path / "state.json"),
-                                    "scientific_authorization": False})
+                                    "scientific_authorization": report['scientific_authorization']})
         return report
 
     def resume(self, old):
         req = self.request(old)
+        if req['controls'].get('source_manifest_sha256'):
+            raise ValueError('bounded_acceptance_resume_requires_accept-machine_with_the_same_pinned_manifest; no_general_research_redispatch')
         # Keep the original sealed run immutable; continuation is a new version.
         new = self.store.create(req["query"], req["controls"])
-        if RunStore.checkpoint(old, "planning"):
+        reuse_plan=RunStore.checkpoint(old, "planning")
+        if reuse_plan and req['controls'].get('coverage_mode')=='exhaustive':
+            previous=json.loads((old/'plan_result.json').read_text())
+            reuse_plan=previous.get('coverage_plan_contract')=='primary-scope-v2'
+        if reuse_plan:
             shutil.copytree(old / "plan", new / "plan")
             for n in ("plan_result.json", "plan_bindings.json"):
                 shutil.copyfile(old / n, new / n)

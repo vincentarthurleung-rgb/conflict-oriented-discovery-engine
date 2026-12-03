@@ -1,0 +1,75 @@
+"""Case-scoped, content-addressed work. Leases recover; paid-send safety is the budget ledger."""
+from contextlib import contextmanager
+from pathlib import Path
+import json
+import sqlite3
+from .storage import canonical, digest
+
+
+class WorkQueue:
+    def __init__(self, path):
+        self.path = Path(path); self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.tx() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS work(kind TEXT, identity TEXT, payload TEXT, state TEXT, result TEXT, reason TEXT, PRIMARY KEY(kind,identity))')
+            db.execute('CREATE INDEX IF NOT EXISTS work_state ON work(kind,state,identity)')
+
+    @contextmanager
+    def tx(self):
+        with sqlite3.connect(self.path, timeout=30) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA journal_mode=WAL'); db.execute('BEGIN IMMEDIATE')
+            yield db
+
+    def put(self, kind, payload):
+        key = digest(payload)
+        with self.tx() as db:
+            db.execute("INSERT OR IGNORE INTO work VALUES(?,?,?,'PENDING',NULL,NULL)", (kind,key,canonical(payload)))
+        return key
+
+    def put_many(self, kind, payloads):
+        """One bounded transaction; publication and budget semantics are separate."""
+        rows=[(kind,digest(p),canonical(p)) for p in payloads]
+        with self.tx() as db:
+            db.executemany("INSERT OR IGNORE INTO work VALUES(?,?,?,'PENDING',NULL,NULL)",rows)
+        return [r[1] for r in rows]
+
+    def recover(self):
+        # Called only under the case execution lock. External model unknowns
+        # remain in the independent cumulative ledger and still block sending.
+        with self.tx() as db: db.execute("UPDATE work SET state='PENDING' WHERE state='LEASED'")
+
+    def claim(self, kind, size):
+        with self.tx() as db:
+            rows = [dict(r) for r in db.execute("SELECT * FROM work WHERE kind=? AND state='PENDING' ORDER BY identity LIMIT ?", (kind,size))]
+            for row in rows:
+                if digest(json.loads(row['payload'])) != row['identity']: raise ValueError('work_payload_hash_drift')
+                db.execute("UPDATE work SET state='LEASED' WHERE kind=? AND identity=?", (kind,row['identity']))
+        return rows
+
+    def settle(self, kind, key, state, result=None, reason=None):
+        if state not in ('DONE','FAILED','PENDING','PENDING_REVIEW','EXCLUDED'): raise ValueError('invalid_work_state')
+        with self.tx() as db:
+            if db.execute('UPDATE work SET state=?,result=?,reason=? WHERE kind=? AND identity=? AND state=\'LEASED\'',
+                          (state,canonical(result) if result is not None else None,reason,kind,key)).rowcount != 1:
+                raise ValueError('work_lease_required')
+
+    def rows(self, kind, state=None):
+        # Bounded DB cursor; caller must not mutate this iterator's connection.
+        with sqlite3.connect(self.path) as db:
+            db.row_factory = sqlite3.Row
+            sql = 'SELECT * FROM work WHERE kind=?' + (' AND state=?' if state else '') + ' ORDER BY identity'
+            for row in db.execute(sql,(kind,state) if state else (kind,)): yield dict(row)
+
+    def snapshot(self):
+        with self.tx() as db:
+            return {kind:{s:n for s,n in db.execute('SELECT state,count(*) FROM work WHERE kind=? GROUP BY state',(kind,))}
+                    for kind, in db.execute('SELECT DISTINCT kind FROM work').fetchall()}
+
+    def checkpoint(self, kind, payload, state, reason=None):
+        """Persist controller window progress; never used as admission evidence."""
+        if state not in ('DONE','FAILED','PENDING','EXCLUDED'): raise ValueError('invalid_checkpoint_state')
+        key=digest(payload)
+        with self.tx() as db:
+            db.execute('INSERT INTO work VALUES(?,?,?,?,NULL,?) ON CONFLICT(kind,identity) DO UPDATE SET state=excluded.state,reason=excluded.reason',
+                       (kind,key,canonical(payload),state,reason))
+        return key

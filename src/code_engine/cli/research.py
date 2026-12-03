@@ -15,11 +15,16 @@ def build_parser():
         s = sub.add_parser(name, help="Create a versioned run and " + ("freeze a plan" if name == "plan" else "execute guarded existing stages"))
         s.add_argument("--query", required=True); s.add_argument("--case-id", required=True)
         s.add_argument("--root", type=Path, default=Path("research_runs"))
-        s.add_argument("--max-downloads", type=int, default=499, help="Case-wide cumulative deduplicated success cap, 1..499")
-        s.add_argument("--max-deep-papers", type=int, default=20, help="Independent per-run model paper capacity")
-        s.add_argument("--max-pairs", type=int, default=100)
+        s.add_argument("--coverage-mode", choices=("exhaustive", "bounded"), help="Default exhaustive; explicit legacy capacity flags select bounded compatibility")
+        s.add_argument("--batch-size", type=int, default=20, help="Resource batch size; never a selection quota")
+        s.add_argument("--max-downloads", type=int, help="Bounded mode only: historical case cap 1..499")
+        s.add_argument("--max-deep-papers", type=int, help="Bounded mode only: per-run paper capacity")
+        s.add_argument("--max-pairs", type=int, help="Bounded mode only: comparison capacity")
         s.add_argument("--model-budget-usd", default="0", help="Requested cap, NOT permission to spend")
+        s.add_argument("--source-cache-root", type=Path, help="Reuse verified physical sources after autonomous identity selection")
+        s.add_argument("--reference-inventory", type=Path, help="Read-only coverage comparison; never seeds retrieval")
         s.add_argument("--execution-config", type=Path, help="Case-bound model/pricing/authorization configuration")
+        s.add_argument('--execution-profile',choices=('development','machine-reviewed-v1'))
         s.add_argument("--offline", action="store_true"); s.add_argument("--dry-run", action="store_true")
         s.add_argument("--api", action="store_true"); s.add_argument("--network", action="store_true")
         s.add_argument("--no-api", action="store_true"); s.add_argument("--no-network", action="store_true")
@@ -41,6 +46,7 @@ def build_parser():
     s.add_argument("--case-id", required=True); s.add_argument("--output", type=Path, required=True)
     s.add_argument("--pricing-proof", type=Path, required=True)
     s.add_argument("--model", choices=("deepseek-flash",), default="deepseek-flash")
+    s.add_argument('--scientific-policy',choices=('machine-dual-review-v1',))
     s.add_argument("--model-budget-usd", required=True); s.add_argument("--max-request-usd", required=True)
     s.add_argument("--max-dispatches", type=int, required=True)
     s.add_argument("--max-input-tokens", type=int, default=131072); s.add_argument("--max-output-tokens", type=int, default=32768)
@@ -56,6 +62,16 @@ def build_parser():
     s = sub.add_parser("authorize", help="Explicitly approve a supplied single-case model/pricing config, separately from run flags")
     s.add_argument("--execution-config", type=Path, required=True)
     s.add_argument("--confirm-model-spend", action="store_true", required=True)
+    for name in ('a-review-queue','a-submit-review','a-results'):
+        s=sub.add_parser(name,help='System A controlled review/results; never reads System B decisions')
+        s.add_argument('--root',type=Path,default=Path('research_runs'));s.add_argument('--case-id',required=True)
+        s.add_argument('--offline',action='store_true')
+        if name=='a-submit-review':
+            s.add_argument('--review-file',type=Path,required=True);s.add_argument('--reviewer-id',required=True)
+    s=sub.add_parser('accept-machine',help='Bounded real model acceptance on two pinned, previously acquired source windows')
+    s.add_argument('--root',type=Path,default=Path('research_runs'));s.add_argument('--case-id',required=True)
+    s.add_argument('--execution-config',type=Path,required=True);s.add_argument('--source-manifest',type=Path,required=True)
+    s.add_argument('--api',action='store_true',required=True);s.add_argument('--network',action='store_true',required=True)
     return p
 
 def init_review(args):
@@ -97,6 +113,25 @@ def main(argv=None):
     try:
         if args.command == "init-review":
             result = init_review(args)
+        elif args.command=='accept-machine':
+            from code_engine.research.machine_acceptance import run_acceptance
+            accepted=run_acceptance(args.root,args.case_id,args.execution_config,args.source_manifest)
+            result={k:accepted[k] for k in ('status','run_directory','costs')}
+        elif args.command in ('a-review-queue','a-submit-review','a-results'):
+            from code_engine.research.storage import ident
+            case=args.root.resolve()/ident(args.case_id)
+            if not (case/'case.json').exists():raise ValueError('existing_system_a_case_required')
+            if args.command=='a-review-queue':
+                from code_engine.research.machine_operator import queue_items
+                result={'items':queue_items(case,fixture=args.offline),'system_b_inputs':False}
+            elif args.command=='a-submit-review':
+                from code_engine.research.machine_operator import submit
+                result=submit(case,args.review_file,args.reviewer_id,fixture=args.offline)
+            else:
+                from code_engine.research.machine_authority import MachineAuthority
+                from code_engine.research.machine_publication import PublicationStore
+                authority=MachineAuthority(case/('.machine_authority_offline' if args.offline else '.machine_authority'),fixture=args.offline)
+                result=PublicationStore(case/('machine_results_offline' if args.offline else 'machine_results'),authority).publish([])
         elif args.command == "configure":
             from code_engine.research.storage import ident
             from code_engine.orchestration.pilot_budget import money_nusd
@@ -120,11 +155,15 @@ def main(argv=None):
             if args.enable_source_applicability_model: stages.append("scientific_inclusion_model")
             if args.enable_scientific_comparison_model: stages.append("scientific_comparison_model")
             if args.enable_joint_extraction_v2_candidate: stages.append("joint_extraction_v2_candidate")
+            if args.scientific_policy:stages.append('machine_scientific_review')
             cfg = {"kind": "owner_authorized_model_budget", "case_id": args.case_id,
                 "total_cap_usd": args.model_budget_usd, "case_cap_usd": args.model_budget_usd,
                 "max_request_usd": args.max_request_usd, "max_dispatches": args.max_dispatches, "max_attempts": args.max_attempts,
                 "authorization_path": str(target.with_suffix(".approval.json")), "authorization_sha256": "NOT_APPROVED",
                 "models": {s: dict(model) for s in stages}}
+            if args.scientific_policy:
+                from code_engine.research.machine_policy import POLICY_ID,POLICY_SHA256
+                cfg['scientific_policy']={'id':POLICY_ID,'sha256':POLICY_SHA256}
             atomic(target,cfg)
             result = {"status": "AUTHORIZATION_REQUIRED", "execution_config": str(target), "case_id": args.case_id}
         elif args.command == "authorize":
@@ -147,9 +186,17 @@ def main(argv=None):
                 if args.offline_recording and not args.offline: raise ValueError("offline_recording_requires_offline")
                 from code_engine.orchestration.pilot_budget import money_nusd
                 money_nusd(args.model_budget_usd, cap=True)
-                c = {k: getattr(args, k) for k in ("max_downloads", "max_deep_papers", "max_pairs", "model_budget_usd", "offline", "dry_run", "api", "network", "no_api", "no_network")}
+                c = {k: getattr(args, k) for k in ("coverage_mode", "batch_size", "max_downloads", "max_deep_papers", "max_pairs", "model_budget_usd", "offline", "dry_run", "api", "network", "no_api", "no_network")}
+                if c["coverage_mode"] is None:
+                    c["coverage_mode"] = "bounded" if any(c[k] is not None for k in ("max_downloads","max_deep_papers","max_pairs")) else "exhaustive"
+                if c["coverage_mode"] == "bounded":
+                    for key, default in (("max_downloads",499),("max_deep_papers",20),("max_pairs",100)):
+                        if c[key] is None: c[key] = default
                 c["execution_config"] = str(args.execution_config.resolve()) if args.execution_config else None
+                c["source_cache_root"] = str(args.source_cache_root.resolve()) if args.source_cache_root else None
+                c["reference_inventory"] = str(args.reference_inventory.resolve()) if args.reference_inventory else None
                 c["offline_recording"] = str(args.offline_recording.resolve()) if args.offline_recording else None
+                c['execution_profile']=args.execution_profile or ('machine-reviewed-v1' if c['coverage_mode']=='exhaustive' else 'development')
                 path = runner.store.create(args.query, c)
                 if args.command == "plan":
                     if args.api or args.offline_recording:
@@ -167,6 +214,8 @@ def main(argv=None):
                               "cancel_requested": (path / "cancel.request.json").exists()}
                     from code_engine.research.storage import local_accounting
                     result["accounting"] = local_accounting(runner.store.case)
+                    progress=path/'exhaustive_progress.json'
+                    if progress.exists():result['exhaustive_progress']=json.loads(progress.read_text())
                 elif args.command == "logs":
                     rows = (path / "events.jsonl").read_text().splitlines() if (path / "events.jsonl").exists() else []
                     result = {"run_id": path.name, "events": [json.loads(x) for x in rows[-max(0, args.tail):]] if args.tail else []}

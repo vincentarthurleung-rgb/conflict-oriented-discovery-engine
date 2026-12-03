@@ -53,31 +53,47 @@ class PlannerClient:
         body = {"model": model["model"], "messages": [{"role": "user", "content": prompt}],
                 "response_format": {"type": "json_object"}, "max_tokens": model["max_output_tokens"]}
         key = digest({"provider": model["provider"], "body": body})
-        target = self.root / (key + ".json")
         with lock(self.root / (key + ".lock")):
-            if target.exists():
-                record = json.loads(target.read_text())
-                if record["body_sha256"] != digest(body) or record["response_sha256"] != digest(record["response"]):
-                    raise BudgetStop("planner_cache_identity_drift")
-                return json.loads(record["response"]["choices"][0]["message"]["content"])
-            if not self.continue_work(): raise BudgetStop("cancel_requested")
-            if len(canonical(body).encode()) > model["max_input_tokens"]: raise BudgetStop("planner_input_token_bound")
-            rid = self.budget.reserve(self.budget.case_id, "planner:" + key, 1, "planner",
-                                      model["max_input_tokens"], model["max_output_tokens"])
-            atomic(self.root / (key + ".intent.json"), {"request_id": rid, "body": body, "body_sha256": digest(body)})
-            self.budget.dispatch(rid)
-            # Any exception after dispatch deliberately retains an unknown reservation.
-            response = self.transport.send(model["provider"], body)
-            usage = response.get("usage") or {}
-            from code_engine.orchestration.pilot_budget import cost_nusd
-            i, o = usage.get("prompt_tokens"), usage.get("completion_tokens")
-            if type(i) is not int or type(o) is not int: raise BudgetStop("planner_usage_missing")
-            receipt = {"provider": model["provider"], "model": response.get("model"),
-                       "input_tokens": i, "output_tokens": o, "cost_usd": str(Decimal(cost_nusd(i, o, model)) / 10**9)}
-            self.budget.settle(rid, receipt)
-            atomic(target, {"request_id": rid, "body_sha256": digest(body), "response": response,
-                            "response_sha256": digest(response), "model_identity": model})
-            return json.loads(response["choices"][0]["message"]["content"])
+            for attempt in range(1, self.budget.config["max_attempts"] + 1):
+                # Preserve the original request and response byte identities. A
+                # billed, malformed response may consume one authorized retry;
+                # an unknown send or cache/ledger mismatch must never do so.
+                stem = key if attempt == 1 else key + ".attempt-" + str(attempt)
+                target = self.root / (stem + ".json")
+                if target.exists():
+                    record = json.loads(target.read_text())
+                    if (record["body_sha256"] != digest(body)
+                            or record["response_sha256"] != digest(record["response"])
+                            or record["model_identity"] != model):
+                        raise BudgetStop("planner_cache_identity_drift")
+                    receipt = next((r for r in self.budget.snapshot(self.budget.case_id)["requests"]
+                                    if r["request_id"] == record["request_id"]), None)
+                    if (not receipt or receipt["state"] != "SETTLED" or receipt["attempt"] != attempt
+                            or receipt["logical_id"] != "planner:" + key):
+                        raise BudgetStop("planner_cache_settled_receipt_required")
+                    response = record["response"]
+                else:
+                    if not self.continue_work(): raise BudgetStop("cancel_requested")
+                    if len(canonical(body).encode()) > model["max_input_tokens"]: raise BudgetStop("planner_input_token_bound")
+                    rid = self.budget.reserve(self.budget.case_id, "planner:" + key, attempt, "planner",
+                                              model["max_input_tokens"], model["max_output_tokens"])
+                    atomic(self.root / (stem + ".intent.json"), {"request_id": rid, "body": body, "body_sha256": digest(body)})
+                    self.budget.dispatch(rid)
+                    # Exceptions after dispatch retain the unknown reservation.
+                    response = self.transport.send(model["provider"], body)
+                    usage = response.get("usage") or {}
+                    from code_engine.orchestration.pilot_budget import cost_nusd
+                    i, o = usage.get("prompt_tokens"), usage.get("completion_tokens")
+                    if type(i) is not int or type(o) is not int: raise BudgetStop("planner_usage_missing")
+                    receipt = {"provider": model["provider"], "model": response.get("model"),
+                               "input_tokens": i, "output_tokens": o, "cost_usd": str(Decimal(cost_nusd(i, o, model)) / 10**9)}
+                    self.budget.settle(rid, receipt)
+                    atomic(target, {"request_id": rid, "body_sha256": digest(body), "response": response,
+                                    "response_sha256": digest(response), "model_identity": model})
+                try:
+                    return json.loads(response["choices"][0]["message"]["content"])
+                except json.JSONDecodeError:
+                    if attempt == self.budget.config["max_attempts"]: raise
 
 def load_budget(path, ledger, *, case_id, cli_cap, offline):
     if path is None: raise BudgetStop("AUTHORIZATION_REQUIRED: execution configuration missing")

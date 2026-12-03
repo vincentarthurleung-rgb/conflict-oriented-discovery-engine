@@ -303,7 +303,7 @@ def test_unknown_planner_request_is_not_redispatched_on_cli_resume(tmp_path,monk
     monkeypatch.setattr(engine,"get_transport",lambda *a,**kw:transport)
     cfg,_=config(tmp_path)
     root=tmp_path/"runs"
-    assert main(["run","--root",str(root),"--case-id","CASE","--query","quercetin affects HepG2 cell viability",
+    assert main(["run", "--coverage-mode", "bounded","--root",str(root),"--case-id","CASE","--query","quercetin affects HepG2 cell viability",
         "--offline","--offline-recording",str(tmp_path/"recording"),"--execution-config",str(cfg),"--model-budget-usd","20"])==2
     path=RunStore(root,"CASE").resolve()
     report=json.loads((path/"report.json").read_text())
@@ -373,7 +373,7 @@ def test_source_eligibility_blocks_before_download_and_science(tmp_path,monkeypa
         transport.metadata=lambda r:{**metadata(r),"title":"Unrelated mineral geology","abstract":""}
     monkeypatch.setattr(engine,"get_transport",lambda *a,**kw:transport)
     cfg,_=config(tmp_path);root=tmp_path/"runs"
-    assert main(["run","--root",str(root),"--case-id","CASE",
+    assert main(["run", "--coverage-mode", "bounded","--root",str(root),"--case-id","CASE",
         "--query","androgen receptor affects skeletal muscle regeneration",
         "--offline","--offline-recording",str(tmp_path/"recording"),"--execution-config",str(cfg),
         "--model-budget-usd","20"])==3

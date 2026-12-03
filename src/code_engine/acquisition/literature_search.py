@@ -54,8 +54,14 @@ class NCBILiteratureClient:
         if not record.get('pmid'):raise ValueError('PMC-only identity requires verified PubMed mapping; source retained unresolved')
         raw=self.fetch({'pmid':str(record['pmid']),'paper_id':str(record['pmid'])},'pubmed');value=parse_pubmed_xml(raw,fallback_pmid=str(record['pmid']))
         root=ET.fromstring(raw)
-        value['publication_types']=[_xml_text(x) for x in root.findall('.//PublicationType')]
-        value['correction_relationships']=[{'ref_type':x.get('RefType'), 'linked_pmid':_xml_text(x.find('PMID')) or None, 'ref_source':_xml_text(x.find('RefSource')) or None} for x in root.findall('.//CommentsCorrections')]
+        article=root if root.tag=='PubmedArticle' else root.find('./PubmedArticle')
+        primary=article.find('./MedlineCitation') if article is not None else None
+        if primary is None or _xml_text(primary.find('./PMID'))!=str(record['pmid']):
+            raise ValueError('official_metadata_primary_pmid_mismatch_or_missing')
+        if value.get('primary_identifier_conflicts'):
+            raise ValueError('official_metadata_conflicting_primary_identifiers')
+        value['publication_types']=[_xml_text(x) for x in primary.findall('./Article/PublicationTypeList/PublicationType')]
+        value['correction_relationships']=[{'ref_type':x.get('RefType'), 'linked_pmid':_xml_text(x.find('PMID')) or None, 'ref_source':_xml_text(x.find('RefSource')) or None} for x in primary.findall('./CommentsCorrectionsList/CommentsCorrections')]
         value['metadata_sha256']=hashlib.sha256(raw.encode()).hexdigest();value['metadata_xml']=raw
         return value
 
@@ -99,20 +105,27 @@ def parse_pubmed_xml(xml_text: str, *, fallback_pmid: str = "") -> dict[str, Any
     if article is None:
         article = root
     sections = []
-    for item in article.findall(".//Abstract/AbstractText"):
+    for item in article.findall("./MedlineCitation/Article/Abstract/AbstractText"):
         value = _xml_text(item)
         if value:
             sections.append({"label": item.attrib.get("Label") or item.attrib.get("NlmCategory") or "", "text": value})
     abstract = "\n".join(f"{item['label']}: {item['text']}" if item["label"] else item["text"] for item in sections)
-    identifiers = {str(item.attrib.get("IdType") or "").casefold(): _xml_text(item) for item in article.findall(".//ArticleId")}
+    identifier_values = {}
+    for item in article.findall("./PubmedData/ArticleIdList/ArticleId"):
+        kind = str(item.attrib.get("IdType") or "").casefold()
+        value = _xml_text(item)
+        if value: identifier_values.setdefault(kind, set()).add(value)
+    conflicts = sorted(k for k,v in identifier_values.items() if len(v)>1 and k in ('pmc','doi','pubmed'))
+    identifiers = {k:next(iter(v)) for k,v in identifier_values.items() if len(v)==1}
     payload = {
-        "pmid": _xml_text(article.find(".//PMID")) or fallback_pmid,
+        "pmid": _xml_text(article.find("./MedlineCitation/PMID")) or fallback_pmid,
         "pmcid": identifiers.get("pmc"), "doi": identifiers.get("doi"),
-        "title": _xml_text(article.find(".//ArticleTitle")),
-        "journal": _xml_text(article.find(".//Journal/Title")),
-        "publication_year": _xml_text(article.find(".//PubDate/Year")) or _xml_text(article.find(".//ArticleDate/Year")) or None,
+        "title": _xml_text(article.find("./MedlineCitation/Article/ArticleTitle")),
+        "journal": _xml_text(article.find("./MedlineCitation/Article/Journal/Title")),
+        "publication_year": _xml_text(article.find("./MedlineCitation/Article/Journal/JournalIssue/PubDate/Year")) or _xml_text(article.find("./MedlineCitation/Article/ArticleDate/Year")) or None,
         "abstract": abstract, "abstract_text": abstract, "abstract_sections": sections,
         "abstract_available": bool(abstract), "metadata_source": "pubmed_xml",
+        "primary_identifier_conflicts": conflicts,
     }
     if not abstract:
         payload["abstract_missing_reason"] = "pubmed_record_has_no_abstract"

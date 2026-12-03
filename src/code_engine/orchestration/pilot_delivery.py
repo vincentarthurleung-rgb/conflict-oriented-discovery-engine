@@ -3,7 +3,8 @@ from __future__ import annotations
 from code_engine.discovery.ai_review_shadow import ShadowAuthority,content_hash
 from code_engine.discovery.pilot_acceptance import validate_review_package,TERMINALS
 
-CASE_TERMINALS=TERMINALS|{'MODEL_FAILED','ACQUISITION_FAILED','INTEGRITY_FAILED','BUDGET_STOP','ATLAS_EXPORT_FAILED','PARTIAL_RESOURCE_STOP'}
+CASE_TERMINALS=TERMINALS|{'MODEL_FAILED','ACQUISITION_FAILED','INTEGRITY_FAILED','BUDGET_STOP','ATLAS_EXPORT_FAILED','PARTIAL_RESOURCE_STOP',
+    'MACHINE_FORMAL_CONFLICT_PUBLISHED','MACHINE_REVIEWED_NO_FORMAL_CONFLICT','MACHINE_REVIEW_INSUFFICIENT_EVIDENCE','EXHAUSTIVE_RECORD_BATCH_COMPLETED'}
 STAGE_STATES={'executed','skipped','blocked','failed'}
 STAGES_V1=('intake','source_selection_acquisition','immutable_handoff','builder_v4','quality_v2',
         'experimental_v3_core','ai_review','normalization_projection','shadow_alignment',
@@ -22,7 +23,7 @@ STAGES=tuple(x for stage in STAGES_V5 for x in ((stage,'observation_applicabilit
     ('scientific_comparison_generation',stage) if stage=='shadow_alignment' else
     (stage,'formal_qualification_dispatch') if stage=='contradiction_classification' else (stage,)))
 
-STAGES_V7=tuple(x for stage in STAGES for x in ((stage,'machine_scientific_admission') if stage=='source_grounded_linkage' else
+STAGES_V7=tuple(x for stage in STAGES if stage!='observation_applicability' for x in ((stage,'machine_scientific_admission','observation_applicability') if stage=='source_grounded_linkage' else
     (stage,'machine_publication') if stage=='hypothesis' else (stage,)))
 
 def make_case_package(manifest:dict,*,pairs:list[dict],artifacts:list[dict],costs:dict)->dict:
@@ -32,13 +33,19 @@ def make_case_package(manifest:dict,*,pairs:list[dict],artifacts:list[dict],cost
              'reason':manifest['terminal_reason'],'sources':manifest.get('sources',[]),
              'run_manifest':manifest,'pair_packages':pairs,'artifacts':artifacts,'costs':costs,
              'uncertainty':'Missing evidence, failed stages and unresolved scientific judgments are retained; a terminal report is not a scientific finding.'}
+    if manifest.get('stage_contract_version')=='case_stages_v7':
+        package.update(schema_version='system_a_machine_case_attempt_v1',scope='MACHINE_REVIEWED_RESEARCH_RUN',
+            scientific_authorization=bool(manifest.get('machine_publication_summary',{}).get('formal_conflicts')),human_gold=False,
+            authority_label='SYSTEM_A_MACHINE_REVIEWED_NOT_HUMAN_GOLD',namespace='system_a_machine_review',execution_path='machine_reviewed',shadow_only=False)
     package['package_sha256']=content_hash(package);validate_case_package(package);return package
 
 
 def validate_case_package(p):
     if p.get('schema_version')=='ai_provisional_review_package_v1':return validate_review_package(p)
-    ShadowAuthority.model_validate({k:p[k] for k in ShadowAuthority.model_fields})
-    if p.get('schema_version')!='ai_provisional_case_attempt_v1' or p.get('terminal_state') not in CASE_TERMINALS:raise ValueError('invalid_case_attempt_terminal')
+    machine=p.get('schema_version')=='system_a_machine_case_attempt_v1'
+    if not machine:ShadowAuthority.model_validate({k:p[k] for k in ShadowAuthority.model_fields})
+    elif p.get('human_gold') is not False or p.get('run_manifest',{}).get('stage_contract_version')!='case_stages_v7':raise ValueError('invalid_machine_package_authority')
+    if p.get('schema_version') not in ('ai_provisional_case_attempt_v1','system_a_machine_case_attempt_v1') or p.get('terminal_state') not in CASE_TERMINALS:raise ValueError('invalid_case_attempt_terminal')
     if p.get('evidence_mode') not in ('authentic_seen_replay','authorized_new_pilot','development_research_run'):raise ValueError('synthetic_or_unknown_case_mode')
     if content_hash({k:v for k,v in p.items() if k!='package_sha256'})!=p.get('package_sha256'):raise ValueError('case_package_hash_mismatch')
     m=p['run_manifest']
@@ -49,7 +56,7 @@ def validate_case_package(p):
         if s['case_id']!=p['case_id'] or s['status'] not in STAGE_STATES or not s['reason'] or s['previous_sha256']!=previous:raise ValueError('case_stage_lineage_invalid')
         if content_hash({k:v for k,v in s.items() if k!='stage_sha256'})!=s['stage_sha256']:raise ValueError('case_stage_hash_mismatch')
         previous=s['stage_sha256'];stage_names.append(s['stage'])
-    expected={'case_stages_v7':STAGES_V7,'case_stages_v6':STAGES,'case_stages_v5':STAGES_V5,'case_stages_v4':STAGES_V4,'case_stages_v3':STAGES_V3,'case_stages_v2':STAGES_V2}.get(m.get('stage_contract_version'),STAGES_V1)
+    expected={'case_stages_v8':STAGES_V7,'case_stages_v7':STAGES_V7,'case_stages_v6':STAGES,'case_stages_v5':STAGES_V5,'case_stages_v4':STAGES_V4,'case_stages_v3':STAGES_V3,'case_stages_v2':STAGES_V2}.get(m.get('stage_contract_version'),STAGES_V1)
     if tuple(stage_names)!=expected or previous!=m['stage_chain_tip']:raise ValueError('case_stage_chain_invalid')
     for a in p['artifacts']:
         import hashlib
