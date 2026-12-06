@@ -3,18 +3,27 @@ from copy import deepcopy
 import json
 from pathlib import Path
 from .storage import digest
-from .machine_policy import POLICY_SHA256
 from .machine_review import derive
 from code_engine.extraction_assets.experimental_core.identities import core_identity
 from code_engine.fulltext.experimental_projection_handoff import prepare_experimental_handoff
 from code_engine.orchestration.pilot_extraction_assets import write_asset
 
 
-def materialize_reviewed_links(record,review,evidence,store,directory):
+def materialize_reviewed_links(record,review,evidence,store,directory, *, review_kind="core"):
     pin=review['authorization'];authorization=json.loads(Path(pin['path']).read_text())
-    if not store.verify(pin,kind='core',binding=authorization['binding']):raise ValueError('link_materialization_requires_authenticated_review')
+    if not store.verify(pin,kind=review_kind,binding=authorization['binding']):raise ValueError('link_materialization_requires_authenticated_review')
+    if review_kind not in (('core','fact') if store.policy['version']==2 else ('core',)):
+        raise ValueError('reviewed_link_materialization_invalid_kind')
     if authorization['lanes']:
-        expected=[derive(json.loads(Path(lane['pins'][-1]['path']).read_bytes())) for lane in authorization['lanes']]
+        expected=[]
+        for lane in authorization['lanes']:
+            # Reparse under the contract in this exact signed request. A new
+            # field-audited response cannot be passed back to the old V2 schema
+            # during downstream component materialization.
+            request=json.loads(Path(lane['pins'][0]['path']).read_text())
+            payload=json.loads(request['messages'][-1]['content'])
+            expected.append(derive(json.loads(Path(lane['pins'][-1]['path']).read_bytes()),
+                policy_version=store.policy_id,request_payload=payload))
     else:
         expected=[json.loads(Path(authorization['system_a_manual_resolution']['path']).read_text())['review']]
     if expected!=review['reviews']:raise ValueError('link_review_payload_modified')
@@ -57,14 +66,15 @@ def materialize_reviewed_links(record,review,evidence,store,directory):
             if result.get('baseline_ref') not in (None,proposal['target_ref']):raise ValueError('review_link_conflicting_baselines')
             result['baseline_ref']=proposal['target_ref']
     parent=core['revision']['identity']
+    policy_hash=store.policy_sha256
     revision=core_identity('structured_experimental_observation_revision_v1',{'parent':parent,'core':core,
-        'reviewed_links':proposals,'policy':POLICY_SHA256})
+        'reviewed_links':proposals,'policy':policy_hash})
     mapping={parent:revision}
     for group,idkey,kind in (('factors','factor_id','experimental_factor_record_v1'),('measurements','measurement_id','measurement_record_v1'),('results','observed_result_id','observed_result_record_v1')):
         for component in core[group]:mapping[component[idkey]]=core_identity(kind,{'parent_component':component['identity'],'revision':revision})
     provenance={**core['revision']['provenance'],'producer':'system_a_reviewed_link_materialization_v1','producer_version':'1',
         'source_artifact_refs':['parent_core_revision:'+parent,'reviewed_links_sha256:'+digest(proposals)],
-        'deterministic_rule_refs':[POLICY_SHA256,'dual_agreed_explicit_links_only'],'offline':True}
+        'deterministic_rule_refs':[policy_hash,'dual_agreed_explicit_links_only'],'offline':True}
     for group,idkey in (('factors','factor_id'),('measurements','measurement_id'),('results','observed_result_id')):
         for component in core[group]:
             component.update(identity=mapping[component[idkey]],observation_revision_identity=revision,provenance=provenance)

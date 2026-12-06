@@ -24,7 +24,19 @@ def build_parser():
         s.add_argument("--source-cache-root", type=Path, help="Reuse verified physical sources after autonomous identity selection")
         s.add_argument("--reference-inventory", type=Path, help="Read-only coverage comparison; never seeds retrieval")
         s.add_argument("--execution-config", type=Path, help="Case-bound model/pricing/authorization configuration")
-        s.add_argument('--execution-profile',choices=('development','machine-reviewed-v1'))
+        s.add_argument('--execution-profile',choices=('development','machine-reviewed-v1','machine-reviewed-v2'))
+        s.add_argument('--research-goal',choices=('question-answer-first-v1','full-scientific-chain'),
+            help='V2 defaults to evidence-answer delivery before full L4; the complete paper queue is retained')
+        s.add_argument('--validation-mode', choices=('first-five-v1','two-cohort-v1'),
+            help='Explicit V2 development five plus next five before expansion; historical defaults unchanged')
+        s.add_argument('--validation-reference-run', help='Sealed development run whose original five must match; never seeds retrieval')
+        s.add_argument('--extraction-scope-contract', choices=('literal-experiment-scope-v1','literal-experiment-scope-v2'),
+            help='Versioned source-scope instructions; historical resumes keep their frozen renderer')
+        s.add_argument('--retained-revalidation', type=Path,
+            help='Pinned existing records for source revalidation after autonomous acquisition; no extraction resend')
+        s.add_argument('--review-field-contract', choices=('candidate-field-audit-v1',),
+            help='Explicit versioned field-by-field machine review; preserves historical review contracts')
+        s.add_argument("--scientific-policy-binding",type=Path,help="Immutable case-bound scientific policy upgrade; no new spend permission")
         s.add_argument("--offline", action="store_true"); s.add_argument("--dry-run", action="store_true")
         s.add_argument("--api", action="store_true"); s.add_argument("--network", action="store_true")
         s.add_argument("--no-api", action="store_true"); s.add_argument("--no-network", action="store_true")
@@ -50,6 +62,14 @@ def build_parser():
         if name=='recover-acquisition':
             s.add_argument('--phase',choices=('metadata','sources','all'),default='all')
             s.add_argument('--apply',action='store_true');s.add_argument('--network',action='store_true')
+    s=sub.add_parser('bind-scientific-policy',help='Bind explicit layered scientific policy; preserves original budget and pending requests')
+    s.add_argument('--root',type=Path,default=Path('research_runs'));s.add_argument('--case-id',required=True)
+    s.add_argument('--execution-config',type=Path,required=True)
+    s.add_argument('--owner-authorization-ref',required=True)
+    s.add_argument('--identity-resources',type=Path)
+    s=sub.add_parser('prepare-question-answer',help='Unpaid preparation; preserves the sealed run, queue and pending sends')
+    s.add_argument('--root',type=Path,default=Path('research_runs'));s.add_argument('--case-id',required=True)
+    s.add_argument('--run-id');s.add_argument('--output',type=Path,required=True);s.add_argument('--identity-resources',type=Path)
     s = sub.add_parser("init-review", help="Create a NEW isolated Atlas database, migrate only that DB, create Owner")
     s.add_argument("--database-path", type=Path, required=True); s.add_argument("--owner-username", required=True)
     s.add_argument("--display-name", default="Research Owner"); s.add_argument("--password-env")
@@ -57,7 +77,8 @@ def build_parser():
     s.add_argument("--case-id", required=True); s.add_argument("--output", type=Path, required=True)
     s.add_argument("--pricing-proof", type=Path, required=True)
     s.add_argument("--model", choices=("deepseek-flash",), default="deepseek-flash")
-    s.add_argument('--scientific-policy',choices=('machine-dual-review-v1',))
+    s.add_argument('--scientific-policy',choices=('machine-dual-review-v1','machine-dual-review-v2'))
+    s.add_argument("--identity-resources",type=Path,help="Explicit immutable exact identity/endpoint resource")
     s.add_argument("--model-budget-usd", required=True); s.add_argument("--max-request-usd", required=True)
     s.add_argument("--max-dispatches", type=int, required=True)
     s.add_argument("--max-input-tokens", type=int, default=131072); s.add_argument("--max-output-tokens", type=int, default=32768)
@@ -124,6 +145,11 @@ def main(argv=None):
     try:
         if args.command == "init-review":
             result = init_review(args)
+        elif args.command=='prepare-question-answer':
+            from code_engine.research.answer_preparation import prepare
+            runner=ResearchRunner(args.root,args.case_id);run=runner.store.resolve(args.run_id)
+            pin=({'path':str(args.identity_resources.resolve()),'sha256':file_hash(args.identity_resources)} if args.identity_resources else None)
+            result=prepare(runner.store.case,run,args.output,identity_resources=pin)
         elif args.command=='accept-machine':
             from code_engine.research.machine_acceptance import run_acceptance
             accepted=run_acceptance(args.root,args.case_id,args.execution_config,args.source_manifest)
@@ -139,10 +165,8 @@ def main(argv=None):
                 from code_engine.research.machine_operator import submit
                 result=submit(case,args.review_file,args.reviewer_id,fixture=args.offline)
             else:
-                from code_engine.research.machine_authority import MachineAuthority
-                from code_engine.research.machine_publication import PublicationStore
-                authority=MachineAuthority(case/('.machine_authority_offline' if args.offline else '.machine_authority'),fixture=args.offline)
-                result=PublicationStore(case/('machine_results_offline' if args.offline else 'machine_results'),authority).publish([])
+                from code_engine.research.machine_operator import read_results
+                result=read_results(case,fixture=args.offline)
         elif args.command in ('isolate-request','reconcile-request','recover-acquisition'):
             runner=ResearchRunner(args.root,args.case_id);path=runner.store.resolve(args.run_id)
             request=runner.request(path);c=request['controls'];case=runner.store.case
@@ -212,10 +236,26 @@ def main(argv=None):
                 "authorization_path": str(target.with_suffix(".approval.json")), "authorization_sha256": "NOT_APPROVED",
                 "models": {s: dict(model) for s in stages}}
             if args.scientific_policy:
-                from code_engine.research.machine_policy import POLICY_ID,POLICY_SHA256
-                cfg['scientific_policy']={'id':POLICY_ID,'sha256':POLICY_SHA256}
+                from code_engine.research.machine_policy import policy_for
+                from code_engine.research.storage import digest
+                selected=policy_for(args.scientific_policy)
+                cfg['scientific_policy']={'id':selected['id'],'sha256':digest(selected)}
+                if args.identity_resources:
+                    from code_engine.research.scientific_identity import validate_identity_resources
+                    resource={'path':str(args.identity_resources.resolve()),'sha256':file_hash(args.identity_resources)}
+                    validate_identity_resources(resource)
+                    cfg['scientific_identity_resources']=resource
             atomic(target,cfg)
             result = {"status": "AUTHORIZATION_REQUIRED", "execution_config": str(target), "case_id": args.case_id}
+        elif args.command == 'bind-scientific-policy':
+            from code_engine.research.scientific_binding import issue_binding
+            from code_engine.research.storage import ident
+            ident(args.case_id)
+            resource=({'path':str(args.identity_resources.resolve()),'sha256':file_hash(args.identity_resources)}
+                if args.identity_resources else None)
+            pin=issue_binding(args.root/args.case_id,args.execution_config,
+                authorization_ref=args.owner_authorization_ref,identity_resources=resource)
+            result={'status':'SCIENTIFIC_POLICY_BOUND_NO_SPEND_OR_RECOVERY_PERMISSION','scientific_policy_binding':pin}
         elif args.command == "authorize":
             from code_engine.orchestration.pilot_budget import ModelBudget
             cfg = json.loads(args.execution_config.read_text())
@@ -246,7 +286,28 @@ def main(argv=None):
                 c["source_cache_root"] = str(args.source_cache_root.resolve()) if args.source_cache_root else None
                 c["reference_inventory"] = str(args.reference_inventory.resolve()) if args.reference_inventory else None
                 c["offline_recording"] = str(args.offline_recording.resolve()) if args.offline_recording else None
+                c['scientific_policy_binding']=({'path':str(args.scientific_policy_binding.resolve()),'sha256':file_hash(args.scientific_policy_binding)} if args.scientific_policy_binding else None)
                 c['execution_profile']=args.execution_profile or ('machine-reviewed-v1' if c['coverage_mode']=='exhaustive' else 'development')
+                if args.research_goal is not None or c['execution_profile']=='machine-reviewed-v2':
+                    c['research_goal']=args.research_goal or 'question-answer-first-v1'
+                if args.validation_mode is not None:
+                    if c['execution_profile']!='machine-reviewed-v2':
+                        raise ValueError('two_cohort_validation_requires_machine_reviewed_v2')
+                    c['validation_mode']=args.validation_mode
+                if args.validation_reference_run:
+                    if c.get('validation_mode')!='two-cohort-v1':raise ValueError('validation_reference_requires_two_cohort_mode')
+                    c['validation_reference_run']=args.validation_reference_run
+                if args.extraction_scope_contract is not None or c.get('validation_mode')=='two-cohort-v1':
+                    if c.get('validation_mode')!='two-cohort-v1':raise ValueError('scoped_extraction_requires_two_cohort_mode')
+                    c['extraction_scope_contract']=args.extraction_scope_contract or 'literal-experiment-scope-v2'
+                if args.retained_revalidation:
+                    if c.get('validation_mode')!='two-cohort-v1':raise ValueError('retained_revalidation_requires_two_cohort_mode')
+                    from code_engine.research.retained_revalidation import load_revalidation
+                    c['retained_revalidation']={'path':str(args.retained_revalidation.resolve()),'sha256':file_hash(args.retained_revalidation)}
+                    load_revalidation(c['retained_revalidation'])
+                if args.review_field_contract is not None:
+                    if c.get('validation_mode')!='two-cohort-v1':raise ValueError('field_audit_requires_two_cohort_mode')
+                    c['review_field_contract']=args.review_field_contract
                 path = runner.store.create(args.query, c)
                 if args.command == "plan":
                     if args.api or args.offline_recording:

@@ -27,7 +27,7 @@ class MachineClient:
             from .paid_io import recover_cache,next_action,trace_attempt,dispatch,protect_result
             logical='acceptance:'+stage+':'+key+':'+digest(identity)
             if hasattr(self.budget,'isolation'):self.budget.isolation.assert_logical_allowed(logical)
-            reserved_rid=recover_cache(self.cache,cache_key,self.budget,identity,logical_id=logical)
+            reserved_rid=recover_cache(self.cache,cache_key,self.budget,identity,logical_id=logical,request_body=body)
             cached=self.cache.load(cache_key,reserved_request_id=reserved_rid)
             if cached is not None:
                 if cached['raw_request_identity']!=identity or cached['settlement']!='verified':raise ValueError('acceptance_raw_cache_binding_mismatch')

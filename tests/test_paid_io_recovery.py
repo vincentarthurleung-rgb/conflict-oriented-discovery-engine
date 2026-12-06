@@ -55,8 +55,8 @@ def usage(budget, raw, stage="quality_v2"):
             "cost_usd": str(Decimal(cost_nusd(i, o, model)) / 10**9)}
 
 
-def settled_crash(case, budget, *, signed=False, original=True, captured=True, signed_raw=None):
-    body, identity, logical, key = request(budget)
+def settled_crash(case, budget, *, signed=False, original=True, captured=True, signed_raw=None, content="Return JSON"):
+    body, identity, logical, key = request(budget, content=content)
     rid = budget.reserve("CASE", logical, 1, "quality_v2", 131072, 32768)
     budget.dispatch(rid)
     cache = SourceModelCache(case / "shared_model_cache")
@@ -314,3 +314,126 @@ def test_real_planner_client_reuses_presend_reservation_without_new_fee(tmp_path
     assert len(rows) == 1 and rows[0]["request_id"] == rid and rows[0]["state"] == "SETTLED"
     assert client.extract_json("Return JSON") == {"result": "ok"}
     assert transport.sends == 1
+
+
+def evidence_files(case):
+    root=case/'attempt_evidence'
+    return {str(p.relative_to(root)):p.read_bytes() for p in root.rglob('*') if p.is_file()}
+
+
+@pytest.mark.parametrize('captured',[True,False])
+def test_redacted_source_token_request_recovers_from_authenticated_exact_body(tmp_path,captured):
+    from code_engine.orchestration.pilot_attempt_evidence import read_verified
+    case,budget=make_budget(tmp_path)
+    cache,key,identity,rid,value=settled_crash(case,budget,signed=True,captured=captured,
+        content='Source token: SRC-OPAQUE-123\nReturn JSON for the source.')
+    evidence=read_verified(case/'attempt_evidence',rid,expected_identity=identity)
+    assert evidence['verified_transport_original'] is True
+    assert evidence['request_material_original'] is False
+    traces_before=evidence_files(case);ledger_before=ledger_rows(budget)
+    kwargs={} if captured else {'request_body':value['request_body']}
+    recover_cache(cache,key,budget,identity,**kwargs)
+    restored=cache.load(key)
+    assert restored['request_body']==value['request_body']
+    assert restored['raw_provider_response']==value['raw_provider_response']
+    recover_cache(cache,key,budget,identity,request_body=value['request_body'])
+    assert ledger_rows(budget)==ledger_before
+    assert evidence_files(case)==traces_before
+
+
+def test_redacted_trace_without_exact_request_material_stays_pending(tmp_path):
+    case,budget=make_budget(tmp_path)
+    cache,key,identity,rid,value=settled_crash(case,budget,signed=True,captured=False,
+        content='Source token: SRC-OPAQUE-123\nReturn JSON.')
+    before=ledger_rows(budget)
+    with pytest.raises(BudgetStop):recover_cache(cache,key,budget,identity)
+    assert (cache.root/(key+'.pending')).exists()
+    assert not (cache.root/(key+'.json')).exists()
+    assert ledger_rows(budget)==before
+
+
+@pytest.mark.parametrize('mismatch',['body','identity','captured_body','captured_request_id'])
+def test_redacted_recovery_rejects_forged_candidate_material(tmp_path,mismatch):
+    import copy
+    case,budget=make_budget(tmp_path)
+    cache,key,identity,rid,value=settled_crash(case,budget,signed=True,captured=True,
+        content='Source token: SRC-OPAQUE-123\nReturn JSON.')
+    body=copy.deepcopy(value['request_body'])
+    if mismatch=='body':body['messages'][0]['content']='Source token: FORGED\nReturn JSON.'
+    elif mismatch=='identity':identity={**identity,'endpoint':'https://forged.invalid'}
+    elif mismatch=='captured_body':
+        value['request_body']['messages'][0]['content']='Source token: FORGED\nReturn JSON.'
+        cache.capture_raw(key,value)
+    else:
+        value['request_id']='forged';cache.capture_raw(key,value)
+    traces_before=evidence_files(case);before=ledger_rows(budget)
+    with pytest.raises((BudgetStop,ValueError)):
+        recover_cache(cache,key,budget,identity,request_body=body)
+    assert ledger_rows(budget)==before
+    assert evidence_files(case)==traces_before
+    assert (cache.root/(key+'.pending')).exists()
+    assert not (cache.root/(key+'.json')).exists()
+
+
+@pytest.mark.parametrize('original',[True,False])
+def test_exact_candidate_body_cannot_recover_unsettled_or_unoriginal_response(tmp_path,original):
+    from code_engine.research.reconciliation import recover_settled_response, inspect_request
+    case,budget=make_budget(tmp_path)
+    body,identity,logical,key=request(budget,content='Source token: SRC-OPAQUE-123\nReturn JSON.')
+    rid=budget.reserve('CASE',logical,1,'quality_v2',131072,32768)
+    budget.dispatch(rid)
+    trace=AttemptEvidence(case/'attempt_evidence',case_id='CASE',request_id=rid,logical_id=logical,
+                          stage='quality_v2',attempt=1,request_identity=identity,request_body=body)
+    trace.prepared();trace.received_http(200,{},canonical(response()).encode(),original_provider_bytes=original)
+    before=ledger_rows(budget)
+    with pytest.raises(BudgetStop):
+        recover_settled_response(budget,rid,evidence_root=case/'attempt_evidence',
+                                 expected_identity=identity,request_body=body)
+    assert not inspect_request(budget,rid,evidence_root=case/'attempt_evidence',expected_identity=identity)['can_settle']
+    assert ledger_rows(budget)==before
+
+
+def test_secret_redaction_and_original_trace_are_preserved_during_reconstruction(tmp_path,monkeypatch):
+    from code_engine.orchestration.pilot_attempt_evidence import read_verified
+    secret='sk-actual-sensitive-test-key-123456'
+    monkeypatch.setenv('OPENAI_API_KEY',secret)
+    case,budget=make_budget(tmp_path)
+    cache,key,identity,rid,value=settled_crash(case,budget,signed=True,captured=False,
+        content='Source token: SRC-OPAQUE-123\nSensitive '+secret+'\nReturn JSON.')
+    before=evidence_files(case)
+    assert all(secret.encode() not in raw for raw in before.values())
+    recover_cache(cache,key,budget,identity,request_body=value['request_body'])
+    assert evidence_files(case)==before
+    evidence=read_verified(case/'attempt_evidence',rid,expected_identity=identity)
+    assert evidence['request_material_original'] is False
+    assert all(secret.encode() not in raw for raw in evidence_files(case).values())
+
+
+def test_redacted_body_reconstruction_cannot_upgrade_reconstructed_response(tmp_path):
+    case,budget=make_budget(tmp_path)
+    cache,key,identity,rid,value=settled_crash(case,budget,signed=True,captured=False,original=False,
+        content='Source token: SRC-OPAQUE-123\nReturn JSON.')
+    before=ledger_rows(budget)
+    with pytest.raises(BudgetStop,match='original_transport_evidence_required'):
+        recover_cache(cache,key,budget,identity,request_body=value['request_body'])
+    assert ledger_rows(budget)==before
+    assert (cache.root/(key+'.pending')).exists()
+    assert not (cache.root/(key+'.json')).exists()
+
+
+@pytest.mark.parametrize('state',['RESERVED','CACHED'])
+def test_current_prepared_body_must_match_identity_before_any_cache_or_reservation_reuse(tmp_path,state):
+    case,budget=make_budget(tmp_path)
+    if state=='CACHED':
+        cache,key,identity,_,_=settled_crash(case,budget,signed=True)
+        recover_cache(cache,key,budget,identity)
+    else:
+        _,identity,logical,key=request(budget)
+        rid=budget.reserve('CASE',logical,1,'quality_v2',131072,32768)
+        cache=SourceModelCache(case/'shared_model_cache');cache.intent(key,'CASE',rid)
+    before=ledger_rows(budget)
+    cache_before={p.name:p.read_bytes() for p in cache.root.glob('*') if p.is_file()}
+    with pytest.raises(BudgetStop,match='current_request_body_identity_mismatch'):
+        recover_cache(cache,key,budget,identity,request_body={'model':'forged'})
+    assert ledger_rows(budget)==before
+    assert {p.name:p.read_bytes() for p in cache.root.glob('*') if p.is_file()}==cache_before

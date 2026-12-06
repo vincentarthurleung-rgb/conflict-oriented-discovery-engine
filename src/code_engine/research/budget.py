@@ -118,7 +118,7 @@ class PlannerClient:
                           if r['logical_id']==logical and r['attempt']==attempt]
                     if rows and rows[0]['state']=='SETTLED':
                         restored=recover_settled_response(self.budget,rows[0]['request_id'],
-                            evidence_root=Path(self.budget.path).parent/'attempt_evidence',expected_identity=identity)
+                            evidence_root=Path(self.budget.path).parent/'attempt_evidence',expected_identity=identity,request_body=body)
                         response=restored['raw_provider_response'];rid=rows[0]['request_id']
                     else:
                         if rows and rows[0]['state'] not in ('RESERVED','REJECTED'):

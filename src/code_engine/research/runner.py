@@ -84,8 +84,8 @@ class ResearchRunner:
             blockers.append("FROZEN_ACQUISITION_TRANSPORT_RUNTIME_MISMATCH")
         # Read actual stage diagnostics when available. Readiness itself never
         # evaluates a pair or creates a scientific authorization.
-        machine=c.get('execution_profile')=='machine-reviewed-v1'
-        scientific = {"status":"NOT_EVALUATED", "native_review_verifier":"machine-dual-review-v1" if machine else "NOT_CONFIGURED"}
+        machine=c.get('execution_profile') in ('machine-reviewed-v1','machine-reviewed-v2')
+        scientific = {"status":"NOT_EVALUATED", "native_review_verifier":c.get("execution_profile", "").replace("machine-reviewed", "machine-dual-review") if machine else "NOT_CONFIGURED"}
         package_path=path/'scientific_package.json'
         if package_path.is_file():
             package=json.loads(package_path.read_text())
@@ -132,11 +132,14 @@ class ResearchRunner:
             except (BudgetStop, OSError, ValueError, KeyError) as error:
                 RunStore.event(path, "authorization", "AUTHORIZATION_REQUIRED", reason=str(error))
                 return self.seal(path)
-            task=budget.config.get('task_binding')
-            if task and (task.get('query_sha256')!=digest(req['query']) or task.get('coverage_mode')!=controls.get('coverage_mode')
-                    or task.get('execution_profile')!=controls.get('execution_profile')):
-                RunStore.event(path,'authorization','BLOCKED',reason='approved_task_query_or_execution_contract_mismatch')
+            try:
+                from .scientific_binding import validate_task_binding
+                validate_task_binding(self.store.case,budget.config,controls,req['query'])
+            except (OSError,ValueError,KeyError,TypeError) as error:
+                RunStore.event(path,'authorization','BLOCKED',reason=str(error))
                 return self.seal(path,budget=budget)
+            from .execution_accounting import pin_start
+            pin_start(path,budget.snapshot(req['case_id'])['requests'])
             try:
                 from code_engine.acquisition.prospective_transport import client_identity
                 client_identity()
@@ -146,9 +149,11 @@ class ResearchRunner:
             cont = lambda: not (path / "cancel.request.json").exists()
             try:
                 transport = get_transport(recording, offline=controls["offline"], authorized=True)
-                if controls.get('execution_profile')=='machine-reviewed-v1':
+                if controls.get('execution_profile') in ('machine-reviewed-v1','machine-reviewed-v2'):
                     from .machine_policy import validate_policy
                     validate_policy(budget.config)
+                    from .scientific_binding import resolve_policy
+                    resolve_policy(self.store.case,budget.config,controls)
                 if controls.get('coverage_mode')=='exhaustive' and not controls['offline']:
                     from .provider_preflight import check
                     check(budget.config,path)
@@ -204,7 +209,7 @@ class ResearchRunner:
                     status = {'executed':'COMPLETED','failed':'FAILED','blocked':'BLOCKED','skipped':'NOT_EXECUTED'}[outcome['stage_status']]
                     RunStore.event(path, 'eligible_'+level, status, reason=outcome['diagnosis'], inputs=outcome)
                 all_executed = bool(formal) and all(formal.get(k,{}).get('diagnosis')=='ELIGIBLE_AND_EXECUTED' for k in ('L2_5','L3','L4'))
-                if controls.get('execution_profile')=='machine-reviewed-v1':
+                if controls.get('execution_profile') in ('machine-reviewed-v1','machine-reviewed-v2'):
                     all_executed=package['terminal_state'] in ('MACHINE_FORMAL_CONFLICT_PUBLISHED','MACHINE_REVIEWED_NO_FORMAL_CONFLICT')
                 if controls.get('coverage_mode')=='exhaustive':
                     all_executed=package['terminal_state']=='EXHAUSTIVE_PROCESSING_COMPLETED'
@@ -233,6 +238,11 @@ class ResearchRunner:
                 seal = json.loads((path / "sealed.json").read_text())
                 if file_hash(path / "report.json") != seal["report_sha256"] or file_hash(path / "state.json") != seal["state_sha256"]:
                     raise ValueError("sealed_report_or_state_hash_drift")
+                recorded=json.loads((path/'report.json').read_text())
+                for pin in recorded.get('question_answer_artifacts',[]):
+                    artifact=Path(pin['path']).resolve()
+                    if artifact.parent!=path.resolve() or artifact.name not in ('question_evidence_answer.json','question_evidence_answer.md') or file_hash(artifact)!=pin['sha256']:
+                        raise ValueError('sealed_question_answer_artifact_drift')
             return json.loads((path / "report.json").read_text())
         return self.build_report(path)
 
@@ -246,26 +256,45 @@ class ResearchRunner:
                                   **({"utf8": p.read_bytes().decode("utf-8")} if not is_exhaustive or p.stat().st_size<=262144 else {"size_bytes":p.stat().st_size,"content_external":True})})
         from .reporting import evidence_inventory
         inventory = evidence_inventory([a for a in artifacts if "utf8" in a])
-        machine=req['controls'].get('execution_profile')=='machine-reviewed-v1'
+        machine=req['controls'].get('execution_profile') in ('machine-reviewed-v1','machine-reviewed-v2')
         package=json.loads((path/'scientific_package.json').read_text()) if (path/'scientific_package.json').exists() else {}
         publication=package.get('run_manifest',{}).get('machine_publication_summary')
+        answer=None
+        if req['controls'].get('execution_profile')=='machine-reviewed-v2':
+            from .question_answer import answer_for_run
+            answer=answer_for_run(self.store.case,path,req,package)
         machine_authority={'scope':'MACHINE_REVIEWED_RESEARCH_RUN','assessment_kind':'SYSTEM_A_DUAL_MACHINE_REVIEW',
             'scientific_authorization':bool(publication and not publication['fixture_namespace'] and publication['formal_conflicts']),
             'human_gold':False,'trusted_grounding':False,'system_b_decision_inputs':False} if machine else AUTHORITY
+        readiness=self.readiness(path)
+        from .execution_accounting import for_run
+        accounting=for_run(path,budget.snapshot(req['case_id'])['requests']) if budget else None
         return {**machine_authority, "schema_version": "machine_research_report_v1" if machine else "development_research_report_v1",
                 "case_id": req["case_id"], "run_id": req["run_id"], "question": req["query"],
                 "status": state["status"], "stages": state["stages"], "controls": req["controls"],
                 "execution_mode": "OFFLINE_TRANSPORT_REPLAY" if req["controls"].get("offline_recording") else
                                   "OFFLINE_NOT_EXECUTED" if req["controls"]["offline"] else "GUARDED_LIVE_ATTEMPT",
                 "downloads": downloads, "costs": budget.snapshot(req["case_id"]) if budget else None,
+                'execution_accounting':accounting,
                 "evidence_inventory": inventory, "artifacts": artifacts,
                 'machine_publication':publication,
+                **({'question_evidence_answer':answer} if answer is not None else {}),
+                **({'admission_layers':{'experimental_facts':len((publication or package.get('run_manifest',{}).get('experimental_fact_publication_summary') or {}).get('experimental_facts',[])),
+                    'strict_causal_records':package.get('run_manifest',{}).get('machine_admission_summary',{}).get('strict_causal_records',package.get('run_manifest',{}).get('counts',{}).get('strict_causal_records',0)),
+                    'formal_conflicts':len((publication or {}).get('formal_conflicts',[]))},'schema_version':'machine_research_report_v2'} if req['controls'].get('execution_profile')=='machine-reviewed-v2' else {}),
                 'exhaustive':package.get("run_manifest") if is_exhaustive else None,
-                "conclusion": ('System A machine-review policy outcomes; inspect decisions, evidence and caveats. Human Gold is not granted.' if machine else "No formal scientific conclusion is authorized. Inspect evidence and recorded blockers."),
-                "readiness": self.readiness(path), "atlas_activation": False}
+                'partial_progress':readiness['runtime']['queue'].get('partial_progress') if is_exhaustive else None,
+                "conclusion": (answer['summary_zh'] if answer is not None else 'System A machine-review policy outcomes; inspect decisions, evidence and caveats. Human Gold is not granted.' if machine else "No formal scientific conclusion is authorized. Inspect evidence and recorded blockers."),
+                "readiness": readiness, "atlas_activation": False}
 
     def seal(self, path, budget=None, downloads=None):
         report = self.build_report(path, budget, downloads)
+        if report.get('question_evidence_answer') is not None:
+            from .question_answer import render_answer
+            atomic(path/'question_evidence_answer.json',report['question_evidence_answer'])
+            (path/'question_evidence_answer.md').write_text(render_answer(report['question_evidence_answer']),encoding='utf-8')
+            report['question_answer_artifacts']=[{'path':str(path/name),'sha256':file_hash(path/name)}
+                for name in ('question_evidence_answer.json','question_evidence_answer.md')]
         atomic(path / "report.json", report)
         (path / "report.md").write_text("# C.O.D.E. Development Research Run\n\n" + req_text(report), encoding="utf-8")
         atomic(path / "sealed.json", {"report_sha256": file_hash(path / "report.json"),
@@ -295,8 +324,13 @@ class ResearchRunner:
 
 def req_text(report):
     from .reporting import render_evidence
+    from .question_answer import render_answer
     return ("- Case: " + report["case_id"] + "\n- Run: " + report["run_id"] +
-            "\n- Status: " + report["status"] + "\n- Scope: DEVELOPMENT_RESEARCH_RUN\n\n" +
+            "\n- Status: " + report["status"] + "\n- Scope: " + report.get('scope','DEVELOPMENT_RESEARCH_RUN') + "\n\n" +
             report["question"] + "\n\n" + report["conclusion"] + "\n\n" +
             "\n".join("- " + k + ": " + v["status"] + " — " + v["reason"] for k, v in report["stages"].items()) + "\n" +
-            render_evidence(report["evidence_inventory"]))
+            render_evidence(report["evidence_inventory"]) +
+            ("\n"+render_answer(report['question_evidence_answer']) if report.get('question_evidence_answer') else '') +
+            ("\n## Partial progress diagnostics\n\n" +
+             json.dumps(report['partial_progress'],ensure_ascii=False,indent=2) + "\n"
+             if report.get('partial_progress') else ""))

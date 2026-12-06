@@ -11,6 +11,11 @@ def exhaustive(controls):
     return controls.get("coverage_mode") == "exhaustive"
 
 def validate_controls(controls):
+    goal=controls.get('research_goal')
+    if goal is not None and goal not in ('question-answer-first-v1','full-scientific-chain'):
+        raise ValueError('unknown_research_goal')
+    if goal=='question-answer-first-v1' and controls.get('execution_profile')!='machine-reviewed-v2':
+        raise ValueError('question_answer_first_requires_v2_profile')
     if exhaustive(controls):
         if any(controls.get(k) is not None for k in ("max_downloads", "max_deep_papers", "max_pairs")):
             raise ValueError("exhaustive_mode_forbids_selection_caps_use_bounded_mode")

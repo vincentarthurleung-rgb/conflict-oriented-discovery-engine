@@ -13,7 +13,10 @@ from scripts import search_plan_v24_alpha318a1_source_contracts as policy
 VERSION='complete_source_windows_v1'
 def text_hash(text):return hashlib.sha256(text.encode()).hexdigest()
 
-def jats_source_view(path,identity):
+def jats_source_view(path,identity,*,structural_tables=False):
+ if structural_tables:
+  from code_engine.fulltext.structural_table_source import structural_jats_source_view
+  return structural_jats_source_view(path,identity)
  path=Path(path);raw=path.read_bytes();root=ET.fromstring(raw);article_xpath='/article'
  if policy.local(root.tag)=='pmc-articleset':
   articles=[n for n in root if policy.local(n.tag)=='article']
@@ -62,6 +65,9 @@ def plan_windows(article,source_sha256,*,max_chars=16000,overlap_chars=256):
  if article.get('blinding_character_map'):
   from code_engine.research.blind_source_projection import verify_projection
   verify_projection(article)
+ elif article.get('source_view_contract') or article.get('table_source_projection') or article.get('source_format')=='complete_jats_structural_tables_v1':
+  from code_engine.fulltext.structural_table_source import verify_structural_source_view
+  verify_structural_source_view(article)
  if not 1<=max_chars<=60000 or not 0<=overlap_chars<max_chars:raise ValueError('invalid_window_bounds')
  sections=list(article['sections'])
  if article.get('abstract'):sections=[{'section_id':'abstract','section_title':'Abstract','text':article['abstract'],'abstract_region':True},*sections]
@@ -79,6 +85,9 @@ def plan_windows(article,source_sha256,*,max_chars=16000,overlap_chars=256):
     if cut>start:end=cut+2
    raw=text[start:end];wid='window_'+content_hash([VERSION,source_sha256,sid,start,end,text_hash(raw)])[:24]
    windows.append({'window_id':wid,'region_id':sid,'section_index':section_index,'section_title':region['section_title'],'source_xpath':region['source_xpath'],'paragraph_id':region['paragraph_id'],'source_char_start':start,'source_char_end':end,'text':raw,'text_sha256':text_hash(raw),'overlap_previous_chars':max(0,windows[-1]['source_char_end']-start) if windows and windows[-1]['region_id']==sid else 0})
+   if article.get('source_view_contract'):
+    if not article.get('article_path'):raise ValueError('structural_source_article_artifact_required')
+    windows[-1]['structural_source_artifact']={'path':article['article_path'],'sha256':source_sha256}
    if end==len(text):break
    start=end-overlap_chars
  plan={'version':VERSION,'source_sha256':source_sha256,'max_chars':max_chars,'overlap_chars':overlap_chars,'regions':regions,'windows':windows,'source_dispositions':article.get('source_dispositions',[]),'scientific_extraction_complete':False,'source_scope':'JATS BODY and article-meta abstracts; front/back bibliographic metadata excluded under existing ConstructionEvidenceDocument input contract; images and external supplements not acquired or interpreted'}
@@ -188,7 +197,7 @@ def grouped_plan_windows(article,source_sha256,*,max_chars=16000,overlap_chars=2
  result={**original,'version':'grouped_source_windows_v3_domain_design' if routing_domain is not None else 'grouped_source_windows_v2_frozen_preflight','routing_domain':routing_domain,'windows':windows,'original_single_region_windows':len(original['windows']),'blocked_window_ids':[w['window_id'] for w in windows if not w['v3_dispatch_eligible']]}
  result.pop('plan_sha256');result['plan_sha256']=content_hash(result);return result
 
-def mapped_evidence_segments(window,span,*,block=None):
+def mapped_evidence_segments(window,span,*,block=None,segmented_structural=False):
  """Map grouped evidence, splitting cross-region spans without invented offsets.
 
  A source span may include controller separators/role labels. Retain its parent
@@ -196,7 +205,10 @@ def mapped_evidence_segments(window,span,*,block=None):
  """
  if '█' in span.get('text',''):raise ValueError('masked_identity_span_is_not_verbatim_scientific_evidence')
  if not window.get('fragments'):
-  return [mapped_evidence(window,span,source_prefix_chars=(block or {}).get('source_prefix_chars',0))]
+  mapped=mapped_evidence(window,span,source_prefix_chars=(block or {}).get('source_prefix_chars',0))
+  if segmented_structural:return _structural_segments(window,mapped)
+  _structural_span_guard(window,mapped)
+  return [mapped]
  block=block or extraction_block(window,'','')
  a,b=span['char_start'],span['char_end']
  if not 0<=a<b<=len(block['text']) or block['text'][a:b]!=span['text'] or text_hash(span['text'])!=span['text_hash']:
@@ -208,7 +220,52 @@ def mapped_evidence_segments(window,span,*,block=None):
   text=block['text'][start:end]
   mapped.append({'evidence_span_id':span['evidence_span_id'],'window_id':window['window_id'],**{k:f[k] for k in ('region_id','section_index','source_xpath','paragraph_id')},'char_start':f['source_char_start']+start-f['block_char_start'],'char_end':f['source_char_start']+end-f['block_char_start'],'text':text,'text_hash':text_hash(text),'parent_block_span':{'char_start':a,'char_end':b,'text_hash':span['text_hash']},'coordinate_space':'exact_source_ArticleJSON_section_unicode_chars'})
  if not mapped:raise ValueError('evidence_points_into_controller_prefix')
+ if segmented_structural:
+  return [piece for item in mapped for piece in _structural_segments(next(f for f in window['fragments'] if f['region_id']==item['region_id'] and f['source_char_start']<=item['char_start']<item['char_end']<=f['source_char_end']),item)]
+ for item in mapped:
+  fragment=next(f for f in window['fragments'] if f['region_id']==item['region_id'] and
+                f['source_char_start']<=item['char_start']<item['char_end']<=f['source_char_end'])
+  _structural_span_guard(fragment,item)
  return mapped
+
+def _structural_segments(window,mapped):
+ ref=window.get('structural_source_artifact')
+ if not ref:return [mapped]
+ path=Path(ref['path'])
+ if file_hash(path)!=ref['sha256']:raise ValueError('structural_source_artifact_hash_drift')
+ article=json.loads(path.read_bytes())
+ if article.get('blinding_character_map'):
+  from code_engine.research.blind_source_projection import verify_projection
+  original,_=verify_projection(article)
+ else:original=article
+ from code_engine.fulltext.structural_table_source import resolve_structural_source_segments,visible_table_lineage
+ result=resolve_structural_source_segments(original,mapped['region_id'],mapped['char_start'],mapped['char_end'])
+ output=[]
+ for index,traced in enumerate(result['segments']):
+  sec=article['sections'][mapped['section_index']]['text']
+  if sec[traced['char_start']:traced['char_end']]!=traced['text']:raise ValueError('structural_source_span_text_drift')
+  traced=visible_table_lineage(traced,sec)
+  output.append({**mapped,'char_start':traced['char_start'],'char_end':traced['char_end'],
+      'text':traced['text'],'text_hash':text_hash(traced['text']),
+      'evidence_segment_id':'segment_'+content_hash([mapped['evidence_span_id'],mapped['region_id'],traced['char_start'],traced['char_end'],text_hash(traced['text'])])[:24],
+      'evidence_segment_index':index,'parent_projected_source_span':{'char_start':mapped['char_start'],'char_end':mapped['char_end'],'text_hash':mapped['text_hash']},
+      'continuous_parent_quote':result['continuous_quote'],'structural_source_lineage':traced})
+ return output
+
+def _structural_span_guard(window,mapped):
+ ref=window.get('structural_source_artifact')
+ if not ref:return
+ path=Path(ref['path'])
+ if file_hash(path)!=ref['sha256']:raise ValueError('structural_source_artifact_hash_drift')
+ article=json.loads(path.read_bytes())
+ if article.get('blinding_character_map'):
+  from code_engine.research.blind_source_projection import verify_projection
+  original,_=verify_projection(article)
+ else:original=article
+ from code_engine.fulltext.structural_table_source import resolve_structural_source_span
+ traced=resolve_structural_source_span(original,mapped['region_id'],mapped['char_start'],mapped['char_end'])
+ if traced['text']!=mapped['text']:raise ValueError('structural_source_span_text_drift')
+ mapped['structural_source_lineage']=traced
 
 def verify_plan_accounting(article,plan):
  """Check actual source intervals, not just counts or declared coverage states."""
@@ -223,6 +280,8 @@ def verify_plan_accounting(article,plan):
    if w.get('fragments') and w['text']!='\n\n'.join(f['text'] for f in fragments):raise ValueError('plan_group_body_mismatch')
    for f in fragments:
     if f['region_id']!=region['region_id']:continue
+    if article.get('source_view_contract') and f.get('structural_source_artifact')!={'path':article['article_path'],'sha256':plan['source_sha256']}:
+     raise ValueError('structural_window_source_binding_drift')
     a,b=f['source_char_start'],f['source_char_end']
     if not 0<=a<b<=len(text) or text[a:b]!=f['text'] or text_hash(f['text'])!=f['text_sha256']:raise ValueError('plan_fragment_coordinate_mismatch')
     intervals.append((a,b))

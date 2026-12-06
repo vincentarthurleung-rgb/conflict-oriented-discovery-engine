@@ -32,6 +32,21 @@ def _require(ok,detail):
     if not ok:raise SourceQuoteLocalizationError('SOURCE_ANCHOR_INTEGRITY_FAILURE',detail)
 
 
+def _structural_quote_guard(article,section_index,start,end):
+    if not article.get('source_view_contract'):return
+    if article.get('blinding_character_map'):
+        from code_engine.research.blind_source_projection import verify_projection
+        original,_=verify_projection(article)
+    else:original=article
+    from code_engine.fulltext.structural_table_source import resolve_structural_source_span
+    section=article['sections'][section_index]
+    try:trace=resolve_structural_source_span(original,section['source_region_id'],start,end)
+    except ValueError as error:
+        raise SourceQuoteLocalizationError('SOURCE_QUOTE_NOT_VERBATIM',str(error)) from error
+    if trace['text']!=section['text'][start:end]:
+        raise SourceQuoteLocalizationError('SOURCE_QUOTE_NOT_VERBATIM','masked_source_span')
+
+
 def context_from_window(document,window,*,source_artifact,expected_source_sha256,authorized_anchor_ids):
     """Caller supplies the already frozen source hash and authorized BODY scope.
 
@@ -100,7 +115,7 @@ def _legitimate(intervals,document,authorized):
     return accepted,outside
 
 
-def localize_source_quote(raw_model_quote,document,context):
+def _localize_source_quote(raw_model_quote,document,context,*,defer_structural_guard=False):
     """Original offsets are recoverable because folding never changes length.
 
     Only U+0020 can be ignored at the model quote's trailing boundary. Tabs,
@@ -109,7 +124,7 @@ def localize_source_quote(raw_model_quote,document,context):
     never deleted from the source or retroactively treated as model evidence.
     """
     _require(bool(context.get('source_identity')),'source_identity_required')
-    _verify_context(document,context)
+    article=_verify_context(document,context)
     if not isinstance(raw_model_quote,str) or not raw_model_quote:
         raise SourceQuoteLocalizationError('SOURCE_QUOTE_NOT_FOUND','empty_quote')
     body=document['body_text'];authorized=set(context['authorized_anchor_ids'])
@@ -144,6 +159,8 @@ def localize_source_quote(raw_model_quote,document,context):
     original=body[a:b]
     m=next(x for x in context['paragraph_source_map'] if x['anchor_id']==p['span_id'])
     source_start=m['source_char_start']+a-p['start_offset'];source_end=source_start+len(original)
+    if not defer_structural_guard:
+        _structural_quote_guard(article,m['section_index'],source_start,source_end)
     return {'matching_policy_version':VERSION,'localization_status':method,'accepted':True,
         'exact_match_boolean':raw_model_quote.encode()==original.encode(),
         'raw_model_quote':raw_model_quote,'raw_model_quote_sha256':_sha(raw_model_quote),
@@ -156,6 +173,51 @@ def localize_source_quote(raw_model_quote,document,context):
         'paragraph_local_start_offset':a-p['start_offset'],'paragraph_local_end_offset':b-p['start_offset'],
         'paragraph_ordinal':p['ordinal'],'anchor_id':p['span_id'],
         'scientific_quality_assessed':False,'scientific_authorization':False}
+
+
+def localize_source_quote(raw_model_quote,document,context):
+    return _localize_source_quote(raw_model_quote,document,context)
+
+
+def localize_source_quote_segments(raw_model_quote,document,context):
+    """New opt-in contract for multiple separately quotable table/source runs.
+
+    Legacy single-quote consumers keep rejecting cross-cell strings. Consumers
+    of this version must present separate segments and table context to review;
+    they cannot forward the parent projected string as a continuous quotation.
+    """
+    located=_localize_source_quote(raw_model_quote,document,context,defer_structural_guard=True)
+    article=_verify_context(document,context)
+    coords=located['original_source_coordinates']
+    if article.get('blinding_character_map'):
+        from code_engine.research.blind_source_projection import verify_projection
+        original,_=verify_projection(article)
+    else:original=article
+    if original.get('source_view_contract'):
+        from code_engine.fulltext.structural_table_source import resolve_structural_source_segments,visible_table_lineage
+        region_id=article['sections'][coords['section_index']]['source_region_id']
+        traced=resolve_structural_source_segments(original,region_id,coords['char_start'],coords['char_end'])
+    else:
+        traced={'segments':[{'char_start':coords['char_start'],'char_end':coords['char_end'],
+                            'text':located['original_source_text'],'verbatim_evidence_eligible':True}],
+                'omitted_formatting':[],'continuous_quote':True}
+    segments=[]
+    for index,span in enumerate(traced['segments']):
+        source_text=article['sections'][coords['section_index']]['text'][span['char_start']:span['char_end']]
+        if source_text!=span['text'] or '█' in source_text:
+            raise SourceQuoteLocalizationError('SOURCE_QUOTE_NOT_VERBATIM','masked_source_span')
+        if original.get('source_view_contract'):
+            span=visible_table_lineage(span,article['sections'][coords['section_index']]['text'])
+        segments.append({'segment_index':index,'original_source_text':source_text,
+            'original_source_text_sha256':_sha(source_text),
+            'original_source_coordinates':{**coords,'char_start':span['char_start'],'char_end':span['char_end']},
+            'structural_source_lineage':span,'scientific_authorization':False})
+    return {'matching_policy_version':'source_quote_segments_v1','accepted':True,
+            'raw_model_quote':raw_model_quote,'raw_model_quote_sha256':_sha(raw_model_quote),
+            'source_localization_audit':{k:v for k,v in located.items() if k not in ('accepted','original_source_text','original_source_text_sha256')},
+            'source_quote_segments':segments,'omitted_controller_formatting':traced['omitted_formatting'],
+            'continuous_quote':traced['continuous_quote'],'scientific_quality_assessed':False,
+            'scientific_authorization':False}
 
 
 def localize_for_quality(raw_quote,document,*,context=None):
@@ -191,6 +253,7 @@ def verify_localized_quote_audit(raw_quote,record):
         article=json.loads(raw);a,b=coords['char_start'],coords['char_end'];text=article['sections'][coords['section_index']]['text']
         _require(type(a) is int and type(b) is int and 0<=a<b<=len(text),'localization_source_coordinates')
         original=text[a:b]
+        _structural_quote_guard(article,coords['section_index'],a,b)
         _require(original==record['original_source_text'] and _sha(original)==record['original_source_text_sha256'],'original_source_text_audit')
         exact=raw_quote.encode()==original.encode()
         _require(record['exact_match_boolean'] is exact,'exact_boolean_audit')
@@ -207,3 +270,10 @@ def verify_localized_quote_audit(raw_quote,record):
     except SourceQuoteLocalizationError:raise
     except (KeyError,TypeError,ValueError,OSError,IndexError) as exc:
         raise SourceQuoteLocalizationError('SOURCE_ANCHOR_INTEGRITY_FAILURE',type(exc).__name__) from exc
+
+
+def verify_localized_quote_segments_audit(raw_quote,record,document,context):
+    """Recompute segmented localization and all source/layout hashes on reuse."""
+    expected=localize_source_quote_segments(raw_quote,document,context)
+    _require(record==expected,'segmented_quote_localization_audit_drift')
+    return expected['source_quote_segments']

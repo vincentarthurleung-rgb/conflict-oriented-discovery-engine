@@ -11,17 +11,53 @@ from .machine_review import dual_review,context_review_material,scientific_candi
 from code_engine.orchestration.pilot_extraction_assets import write_asset
 
 
+def _policy_id():
+    store=current_authority()
+    return store.policy_id if store is not None else POLICY_ID
+
+
+def _policy_hash():
+    store=current_authority()
+    return store.policy_sha256 if store is not None else POLICY_SHA256
+
+
+def _global_integrity_failure(error):
+    """A damaged archive or authority cannot be isolated as one bad record."""
+    return str(error).startswith((
+        'machine_review_source_hash_drift', 'machine_review_observation_collision',
+        'machine_source_frontier_binding_mismatch', 'machine_review_receipt_hash_drift',
+        'immutable_machine_authorization_drift', 'immutable_raw_review_response_drift',
+        'machine_review_raw_object_mismatch', 'machine_review_request_binding_mismatch',
+        'machine_review_response_binding_mismatch', 'context_candidate_hash_drift',
+        'scientific_policy_binding_drift', 'scientific_identity_resource_hash_drift',
+        'retained_fact_review_not_authenticated_or_stale',
+        'scope_context_',
+    ))
+
+
 def evidence_for(record, endpoint):
     from code_engine.orchestration.pilot_assessment_generation import native_evidence
+    from code_engine.fulltext.structural_table_source import source_table_layout_context
     _,spans=native_evidence(record)
-    return [{"review_evidence_id":endpoint+":"+s['evidence_span_id'],"endpoint":endpoint,
-             "anchor_id":s['evidence_span_id'],"text":s['text'],"source_sha256":record['source']['binding']['source_sha256']}
-            for s in spans]
+    evidence=[]
+    for span in spans:
+        item={"review_evidence_id":endpoint+":"+span.get('evidence_segment_id',span['evidence_span_id']),"endpoint":endpoint,
+              "anchor_id":span['evidence_span_id'],"text":span['text'],"source_sha256":record['source']['binding']['source_sha256'],
+              **{key:span[key] for key in ('evidence_segment_id','source_xpath','char_start','char_end') if key in span}}
+        layout=span.get('structural_source_lineage',{}).get('table_context',span.get('table_context'))
+        if layout is not None:
+            item['table_context']=source_table_layout_context(layout)
+        evidence.append(item)
+    if evidence and record.get('source_scope_context_contract')=='noncitable_source_scope_context_v1':
+        from .source_scope_context import source_scope_context
+        evidence[0]['source_scope_context']=source_scope_context(record,spans)
+    return evidence
 
 
 def validate_component_sources(envelope,evidence):
     """A raw component value cannot acquire authority from unrelated citations."""
-    texts={e['anchor_id']:e['text'] for e in evidence}
+    texts={}
+    for item in evidence:texts.setdefault(item['anchor_id'],[]).append(item['text'])
     # qualitative_result is a semantic description, not a verbatim raw field;
     # its support is evaluated by the source-bounded result/causal rubric.
     groups={'factors':('raw_text',),'measurements':('measured_entity_raw','property_or_endpoint_raw','method_raw')}
@@ -30,11 +66,11 @@ def validate_component_sources(envelope,evidence):
             refs=component['evidence_anchor_ids']
             for field in fields:
                 value=component.get(field)
-                if value is not None and (not value or not any(value in texts.get(ref,'') for ref in (refs or texts.keys()))):
+                if value is not None and (not value or not any(value in text for ref in (refs or texts.keys()) for text in texts.get(ref,[]))):
                     raise ValueError('core_component_not_literal_source_bound:'+group+'.'+field)
 
 
-def prepare_records(records, model_call, directory):
+def _prepare_records_v1(records, model_call, directory):
     store=current_authority()
     if store is None: raise ValueError('system_a_review_authority_not_active')
     rows=[]
@@ -96,9 +132,142 @@ def prepare_records(records, model_call, directory):
         except (ValueError,KeyError,TypeError,OSError) as error:
             row.update(status='PENDING_REVIEW',reason=str(error))
         rows.append(row)
-    result={'schema_version':'system_a_machine_admission_v1','policy_sha256':POLICY_SHA256,
+    result={'schema_version':'system_a_machine_admission_v1','policy_sha256':_policy_hash(),
             'observations':rows,'pending_review':[r for r in rows if r['status'] in ('PENDING_REVIEW','BLOCKED_EXISTING_CORE_GATES')],
             'system_b_decision_inputs':False,'human_gold':False}
+    write_asset(Path(directory)/'machine_admission.json',result)
+    return result
+
+
+def prepare_records(records, model_call, directory):
+    store = current_authority()
+    if store is not None and store.policy['version']==2:
+        return _prepare_records_v2(records, model_call, directory)
+    return _prepare_records_v1(records, model_call, directory)
+
+
+def _prepare_records_v2(records, model_call, directory):
+    from .machine_facts import validate_experimental_fact, preflight_experimental_fact
+    from .machine_links import materialize_reviewed_links
+    from .machine_projection import project_reviewed_native
+    from code_engine.orchestration.pilot_context_assets import materialize_native_context
+    from code_engine.normalization.core_eligibility import core_graph_eligibility
+    store=current_authority();rows=[]
+    for record in records:
+        envelope=json.loads(Path(record['core']).read_text())
+        oid=envelope['ExperimentalObservationV3']['observation_id']
+        row={'observation_id':oid,'human_gold':False,'fact_status':'PENDING_REVIEW',
+             'causal_status':'NOT_AUTHORIZED','status':'PENDING_REVIEW','review_items':[]}
+        try:
+            # Immutable source drift is global, even when local facts are incomplete.
+            from .storage import file_hash
+            if file_hash(record['source']['article_path']) != record['source']['binding']['source_sha256']:
+                raise ValueError('machine_review_source_hash_drift')
+            if record.get('context_asset_pin'):
+                context_pin=record['context_asset_pin']
+                if file_hash(context_pin['path']) != context_pin['sha256']:
+                    raise ValueError('context_candidate_hash_drift')
+            from .machine_component_recovery import recover_source_components
+            recovered=recover_source_components(record,Path(directory)/'source_component_recovery')
+            if recovered:
+                record.update({k:recovered[k] for k in ('core','packet','prepared')})
+                for permission in ('experimental_fact_authorization','machine_review_authorization',
+                                   'context_review_authorization','context_asset_pin'):
+                    record.pop(permission,None)
+                materialize_native_context(record,Path(record['core']).parent)
+                envelope=json.loads(Path(record['core']).read_text())
+                row['component_recovery']=recovered['recovery']
+            preflight=preflight_experimental_fact(record)
+            row['fact_preflight']=preflight
+            if not preflight['eligible_for_review']:
+                row['reason']='experimental_fact_preflight_blocked'
+                if any('not_literal_source_bound' in reason for reason in preflight['blockers']):
+                    row['failure_class']='TECHNICAL_VALIDATION_FAILURE'
+                rows.append(row)
+                continue
+            binding=store.register(record)
+            evidence=evidence_for(record,'observation')
+            validate_component_sources(envelope,evidence)
+            candidate={k:envelope[k] for k in ('ExperimentalObservationV3','ExperimentalCore')}
+            row['review_items']=[{'kind':'fact','binding':binding,'candidate':scientific_candidate(candidate,kind='fact',policy_version=store.policy_id),'evidence':evidence,'factor_ids':[]}]
+            previous=record.get('experimental_fact_authorization')
+            if previous:
+                if not store.verify(previous,kind='fact',binding=binding) or not store.has_machine_consensus(previous):
+                    raise ValueError('retained_fact_review_not_authenticated_or_stale')
+                fact={'status':'APPROVED','authorization':previous,'reused_authenticated_review':True}
+            else:
+                fact=dual_review('fact',binding,candidate,evidence,model_call,store,record['record_key'])
+            row['fact_review']=fact
+            if fact['status']!='APPROVED':
+                row['reason']='experimental_fact_dual_review_not_approved';rows.append(row);continue
+            materialized=None if previous else materialize_reviewed_links(record,fact,evidence,store,
+                Path(directory)/'reviewed_facts',review_kind='fact')
+            if materialized:
+                parent=fact['authorization']
+                record.update({k:materialized[k] for k in ('core','packet','prepared')})
+                binding=store.register(record,reviewed_parent=parent)
+                fact['authorization']=store.from_review('fact',binding,parent)
+                fact['parent_review_authorization']=parent
+                record.pop('context_asset_pin',None)
+                materialize_native_context(record,Path(record['core']).parent)
+                envelope=json.loads(Path(record['core']).read_text())
+            record['experimental_fact_authorization']=fact['authorization']
+            row['fact_gate']=validate_experimental_fact(record,store,fact)
+            if not row['fact_gate']['eligible']:
+                row['reason']='experimental_fact_structural_gate_blocked';rows.append(row);continue
+            row['review_items']=[]
+            row['fact_status']='ADMITTED_EXPERIMENTAL_FACT'
+            record['experimental_fact_status']='ADMITTED_EXPERIMENTAL_FACT'
+            preview=project_reviewed_native(record['prepared'],policy_version=store.policy_id,
+                identity_resources=store.identity_resources)
+            row['identity_resolution_tasks']=preview.get('identity_resolution_tasks',[])
+            from .identity_triage import triage_tasks
+            row['identity_source_triage']=triage_tasks(row['identity_resolution_tasks'])
+            if not preview.get('machine_projection_audit',{}).get('valid_design'):
+                row.update(status='FACT_ADMITTED_CAUSAL_PENDING',reason='native_causal_projection_requirements_unresolved')
+                row['projection_preflight']=preview.get('machine_projection_audit',{})
+                rows.append(row);continue
+            candidate={k:envelope[k] for k in ('ExperimentalObservationV3','ExperimentalCore')}
+            row['review_items']=[{'kind':'core','binding':binding,'candidate':scientific_candidate(candidate,kind='core',policy_version=store.policy_id),'evidence':evidence,'factor_ids':[]}]
+            core=dual_review('core',binding,candidate,evidence,model_call,store,record['record_key'])
+            row['core_review']=core
+            if core['status']!='APPROVED':
+                row.update(status='FACT_ADMITTED_CAUSAL_PENDING',reason='causal_dual_review_not_approved')
+                rows.append(row);continue
+            row['review_items']=[]
+            record['machine_review_authorization']=core['authorization']
+            record['prepared']['machine_review_authorization']=core['authorization']
+            record['prepared']=project_reviewed_native(record['prepared'],policy_version=store.policy_id,
+                identity_resources=store.identity_resources)
+            row['core_gate']=core_graph_eligibility(record['prepared'])
+            if row['core_gate']['eligible'] and row['core_gate']['conflict_eligible']:
+                row['causal_status']='AUTHORIZED_STRICT_CAUSAL_RELATION'
+            if record.get('context_asset_pin'):
+                pin=record['context_asset_pin'];context=json.loads(Path(pin['path']).read_text())
+                from .storage import file_hash
+                if file_hash(pin['path'])!=pin['sha256']:raise ValueError('context_candidate_hash_drift')
+                material=context_review_material(context)
+                cb={'native':native_binding(envelope),'context_content_sha256':digest(material)}
+                row['review_items']=[{'kind':'context','binding':cb,'candidate':scientific_candidate(material,kind='context',policy_version=store.policy_id),'evidence':evidence,'factor_ids':[]}]
+                reviewed=dual_review('context',cb,material,evidence,model_call,store,record['record_key'])
+                row['context_review']=reviewed
+                if reviewed['status']=='APPROVED':
+                    record['context_review_authorization']=reviewed['authorization']
+                    row['review_items']=[]
+            if (row['causal_status']=='AUTHORIZED_STRICT_CAUSAL_RELATION'
+                    and row.get('context_review',{}).get('status')=='APPROVED'):
+                row['status']='AUTHORIZED_MACHINE_CORE_AND_CONTEXT_REVIEWED'
+            else:row['status']='FACT_ADMITTED_CAUSAL_PENDING'
+        except (ValueError,KeyError,TypeError) as error:
+            if _global_integrity_failure(error):raise
+            row.update(status='PENDING_REVIEW',reason=str(error),failure_class='TECHNICAL_VALIDATION_FAILURE')
+        rows.append(row)
+    result={'schema_version':'system_a_layered_admission_v2','policy_sha256':store.policy_sha256,
+        'observations':rows,'pending_review':[r for r in rows if r['status']!='AUTHORIZED_MACHINE_CORE_AND_CONTEXT_REVIEWED'],
+        'fact_admitted_records':sum(r['fact_status']=='ADMITTED_EXPERIMENTAL_FACT' for r in rows),
+        'strict_causal_records':sum(r['causal_status']=='AUTHORIZED_STRICT_CAUSAL_RELATION' for r in rows),
+        'formal_admitted_records':sum(r['status']=='AUTHORIZED_MACHINE_CORE_AND_CONTEXT_REVIEWED' for r in rows),
+        'system_b_decision_inputs':False,'human_gold':False}
     write_asset(Path(directory)/'machine_admission.json',result)
     return result
 
@@ -128,7 +297,7 @@ def _difference(a,b,q,artifacts):
         observation_a_id=q.observation_a_id,observation_b_id=q.observation_b_id,
         claim_a_identity=q.endpoint_claim_identity_a,claim_b_identity=q.endpoint_claim_identity_b,
         disagreement_signal=artifacts['signal'],candidate_reason=['validated_native_v2_qualification'],
-        candidate_generation_version=POLICY_ID,context_a_status='validated',context_b_status='validated',context_readiness='context_ready',
+        candidate_generation_version=_policy_id(),context_a_status='validated',context_b_status='validated',context_readiness='context_ready',
         provenance={'qualification_identity':q.qualification_identity},validation_status='validated')
     candidate['conflict_candidate_identity']=conflict_candidate_identity(candidate)
     candidate,errors=validate_conflict_candidate(ConflictCandidate(**candidate))
@@ -187,18 +356,18 @@ def _attributions(difference,binding,review):
         common=dict(pair_id=difference.candidate_id,context_difference_identity=difference.context_difference_identity,
             context_difference_binding_identity=binding.migration_binding_identity,factor_id=item['factor_id'],
             adjudication_identity=review['authorization']['identity'],rationale=item['rationale'],
-            provenance={'authority_validated':True,'policy_sha256':POLICY_SHA256,'review_authorization':review['authorization']},
+            provenance={'authority_validated':True,'policy_sha256':_policy_hash(),'review_authorization':review['authorization']},
             validation_status='validated' if assessed else 'unvalidated')
         c=dict(**common,factor_registry_identity=difference.factor_registry_identity,
             assessment_status='validated' if assessed else 'insufficient_information',effect_assessment_status='assessed' if assessed else None,
-            comparability_severity=item['severity'] if assessed else None,comparability_policy_identity=POLICY_SHA256,
+            comparability_severity=item['severity'] if assessed else None,comparability_policy_identity=_policy_hash(),
             validator_version='factor_comparability_validator_v1')
         c['factor_comparability_identity']=factor_comparability_identity(c)
         c,errors=validate_factor_comparability(FactorComparabilityAssessment(**c),difference=difference,difference_binding=binding)
         if errors:raise ValueError(errors)
         e=dict(**common,contradiction_signal_identity=binding.contradiction_signal_identity,
             assessment_status='assessed' if assessed else 'insufficient_information',explanatory_effect=item['explanation'] if assessed else None,
-            explanation_policy_identity=POLICY_SHA256,validator_version='factor_divergence_explanation_validator_v1')
+            explanation_policy_identity=_policy_hash(),validator_version='factor_divergence_explanation_validator_v1')
         e['factor_divergence_explanation_identity']=factor_divergence_explanation_identity(e)
         e,errors=validate_divergence_explanation(FactorDivergenceExplanation(**e),difference=difference,difference_binding=binding,
             signal=SimpleNamespace(validation_status='validated',contradiction_signal_identity=binding.contradiction_signal_identity))
@@ -219,7 +388,7 @@ def dispatch_machine(request,comparison,records,model_call,directory):
     store=current_authority();decisions=[]
     lookup={json.loads(Path(r['core']).read_text())['ExperimentalObservationV3']['observation_id']:r for r in records}
     for row in result['pairs']:
-        decision={'schema_version':'machine_conflict_decision_v1','pair_id':row['pair_id'],'policy_sha256':POLICY_SHA256,
+        decision={'schema_version':'machine_conflict_decision_v1','pair_id':row['pair_id'],'policy_sha256':_policy_hash(),
             'formal_conflict_confirmed':False,'status':'PENDING_REVIEW','human_gold':False,'namespace':store.namespace}
         try:
             if row['L3']['diagnosis']!='ELIGIBLE_AND_EXECUTED':
@@ -247,13 +416,39 @@ def dispatch_machine(request,comparison,records,model_call,directory):
             decision['publication_key']=digest([sorted(str(publication_key(r['source']['identity'])) for r in (a,b)),
                 gate['subject_effective_canonical_id'],'regulation' if gate['relation_family'] in ('positive_regulation','negative_regulation') else gate['relation_family'],gate['object_effective_canonical_id']])
             entry=authorize_entry(qualification=q,authority=build_authority_sidecar(q),endpoint_a=context_endpoint(a,q,'a'),
-                endpoint_b=context_endpoint(b,q,'b'),policy_identity=POLICY_SHA256)
+                endpoint_b=context_endpoint(b,q,'b'),policy_identity=_policy_hash())
             if entry.entry_status!='ready':
                 decision['blockers']=[entry.primary_block_reason];decisions.append(decision);continue
             difference,binding=_difference(a,b,q,artifacts)
-            if any(f.claim_a_value is None or f.claim_b_value is None for f in difference.factor_differences):
-                raise ValueError('required_factor_source_value_missing; correct bound evidence in a new revision')
             evidence=evidence_for(a,'a')+evidence_for(b,'b')
+            active_factor_ids=None
+            if store.policy['version']==2:
+                from .context_applicability import plan_context_applicability,reviewed_applicability
+                contexts=[json.loads(Path(r['observation_context_pin']['path']).read_text()) for r in (a,b)]
+                forms=[json.loads(Path(r['core']).read_text())['ExperimentalObservationV3'] for r in (a,b)]
+                designs={f['experiment']['design_type'] for f in forms}
+                if designs!={'in_vitro'}:raise ValueError('context_applicability_profile_requires_explicit_supported_design')
+                types={i['intervention_type'] for f in forms for i in f['interventions'] if i['role']=='primary'}
+                plan=plan_context_applicability(*contexts,profile='in_vitro',comparative=True,
+                    intervention_type=next(iter(types)) if len(types)==1 else None)
+                abinding={'qualification_identity':q.qualification_identity,'plan_identity':plan['plan_identity'],
+                    'difference_sha256':digest(difference.model_dump(mode='json'))}
+                decision['review_items']=[{'kind':'applicability','binding':abinding,'candidate':scientific_candidate({'applicability_plan':plan},kind='applicability',policy_version=store.policy_id),'evidence':evidence,'factor_ids':[]}]
+                app=dual_review('applicability',abinding,{'applicability_plan':plan},evidence,model_call,store,
+                    digest(row['pair_id'])[:20])
+                decision['applicability_review']=app
+                decision['context_applicability_plan']=plan
+                if app['status']!='APPROVED':raise ValueError('context_applicability_dual_review_not_approved')
+                reviewed=reviewed_applicability(plan,[v['applicability'] for v in app['reviews']],
+                    authorization_verified=store.verify(app['authorization'],kind='applicability',binding=abinding)
+                        and store.has_machine_consensus(app['authorization']))
+                decision['context_applicability']=reviewed
+                if reviewed['ready_for_effect_review']:decision['review_items']=[]
+                if not reviewed['ready_for_effect_review']:
+                    raise ValueError('required_context_factors_unresolved:'+','.join(reviewed['blockers']))
+                active_factor_ids=reviewed.get('effect_factor_ids',reviewed['required_active_factor_ids'])
+            elif any(f.claim_a_value is None or f.claim_b_value is None for f in difference.factor_differences):
+                raise ValueError('required_factor_source_value_missing; correct bound evidence in a new revision')
             candidate={'qualification':q.model_dump(mode='json'),'context_difference':difference.model_dump(mode='json'),
                 'observations':[json.loads(Path(r['core']).read_text())['ExperimentalObservationV3'] for r in (a,b)]}
             pair_binding={'qualification_identity':q.qualification_identity,'difference_sha256':digest(difference.model_dump(mode='json')),
@@ -261,8 +456,8 @@ def dispatch_machine(request,comparison,records,model_call,directory):
             # Local artifact paths are provenance only, not model/cache identity.
             model_binding={'qualification_identity':q.qualification_identity,'difference_sha256':pair_binding['difference_sha256'],
                 'sources':[{k:v for k,v in s.items() if k!='pins'} for s in pair_binding['source_bindings']]}
-            factor_ids=[f.factor_id for f in difference.factor_differences]
-            review_item={'kind':'pair','binding':model_binding,'evidence':evidence,'factor_ids':factor_ids,'candidate':scientific_candidate(candidate)}
+            factor_ids=active_factor_ids if active_factor_ids is not None else [f.factor_id for f in difference.factor_differences]
+            review_item={'kind':'pair','binding':model_binding,'evidence':evidence,'factor_ids':factor_ids,'candidate':scientific_candidate(candidate,kind='pair',policy_version=store.policy_id)}
             decision['review_items']=[review_item]
             review=dual_review('pair',model_binding,candidate,evidence,model_call,store,digest(row['pair_id'])[:20],factor_ids=factor_ids)
             decision.update(pair_review=review,qualification=q.model_dump(mode='json'),entry=entry.model_dump(mode='json'),
@@ -290,7 +485,7 @@ def dispatch_machine(request,comparison,records,model_call,directory):
                 from code_engine.hypothesis.validation_requirements import build_validation_requirements_for_hypothesis
                 from code_engine.hypothesis.hyperedge_builder import build_hypothesis_hyperedge
                 from code_engine.hypothesis.reasoning import build_reasoning_record
-                h={'hypothesis_id':'hypothesis:'+digest([row['pair_id'],POLICY_SHA256]),
+                h={'hypothesis_id':'hypothesis:'+digest([row['pair_id'],_policy_hash()]),
                     'hypothesis_type':'mechanism_conflict_hypothesis','source_mode':'system_a_machine_review',
                     'source_scope':'full_text','evidence_tier':'fulltext_evidence',
                     'subject_canonical_id':gate['subject_effective_canonical_id'],'object_canonical_id':gate['object_effective_canonical_id'],
@@ -311,6 +506,7 @@ def dispatch_machine(request,comparison,records,model_call,directory):
             # cannot change a classification while reusing a pair-review receipt.
             decision['authorization']=store.from_review('decision',{'decision_sha256':digest(decision)},review['authorization'])
         except (ValueError,KeyError,TypeError,OSError) as error:
+            if store.policy['version']==2 and (isinstance(error,OSError) or _global_integrity_failure(error)):raise
             decision.update(status='PENDING_REVIEW',formal_conflict_confirmed=False,reason=str(error))
             row['L4']=diagnostic('BLOCKED_MISSING_EVIDENCE',[str(error)])
         decisions.append(decision)
@@ -322,7 +518,7 @@ def dispatch_machine(request,comparison,records,model_call,directory):
         result['stages'][stage]={**diagnostic(state,list(dict.fromkeys(b for i in items for b in i['blockers']))),
             'pair_count':len(items),'executed_pair_count':sum(i['diagnosis']=='ELIGIBLE_AND_EXECUTED' for i in items)}
     result.update(schema_version='system_a_machine_dispatch_v1',decisions=decisions,
-        production_formal_verifier=POLICY_ID,available_final_adjudicator_scope='system_a_dual_machine_policy',
+        production_formal_verifier=_policy_id(),available_final_adjudicator_scope='system_a_dual_machine_policy',
         formal_conflict_authorized=any(d['formal_conflict_confirmed'] for d in decisions),
         scientific_authorization=any(d['formal_conflict_confirmed'] for d in decisions),human_gold=False)
     write_asset(Path(directory)/'machine_decisions.json',result)

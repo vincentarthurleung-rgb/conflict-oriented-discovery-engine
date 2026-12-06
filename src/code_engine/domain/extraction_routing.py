@@ -141,28 +141,43 @@ def guidance(decision):
             "Split distinct experiments and retain unknowns; the original source-anchor and output-schema rules prevail.")
 
 
-def prepare_v3_prompt(article, block, *, question_domain=None):
+def prepare_v3_prompt(article, block, *, question_domain=None, live_contract=False, scope_contract="literal-experiment-scope-v1"):
     from code_engine.fulltext.fulltext_l1_v2 import build_prompt, PROMPT_VERSION, SCHEMA_VERSION, schema_hash
-    from code_engine.schemas.fulltext_observation_draft import DRAFT_SCHEMA_VERSION
+    from code_engine.schemas.fulltext_observation_draft import DRAFT_SCHEMA_VERSION, LIVE_DRAFT_SCHEMA_VERSION
+    from code_engine.fulltext.fulltext_l1_v2 import build_live_draft_prompt, LIVE_PROMPT_VERSION, live_schema_hash, validate_live_scope_contract, LIVE_SCOPE_CONTRACT_V2
+    validate_live_scope_contract(scope_contract)
     decision = routing_decision(block_design(block), question_domain=question_domain,
                                input_hashes={"article": digest(article), "block": digest(block)})
-    text = build_prompt({"pmcid": article.get("pmcid"), "pmid": article.get("pmid")}, block) + guidance(decision)
-    decision.update(prompt_profile=V3_PROFILE, prompt_version="1", base_prompt_version=PROMPT_VERSION,
-                    schema_version=DRAFT_SCHEMA_VERSION, formal_schema_version=SCHEMA_VERSION,
-                    schema_sha256=schema_hash(), compiled_prompt_sha256=hashlib.sha256(text.encode()).hexdigest())
+    renderer = build_live_draft_prompt if live_contract else build_prompt
+    kwargs = {"scope_contract": scope_contract} if live_contract else {}
+    text = renderer({"pmcid": article.get("pmcid"), "pmid": article.get("pmid")}, block, **kwargs) + guidance(decision)
+    decision.update(prompt_profile=V3_PROFILE, prompt_version="1", base_prompt_version=LIVE_PROMPT_VERSION if live_contract else PROMPT_VERSION,
+                    schema_version=LIVE_DRAFT_SCHEMA_VERSION if live_contract else DRAFT_SCHEMA_VERSION, formal_schema_version=SCHEMA_VERSION,
+                    schema_sha256=live_schema_hash() if live_contract else schema_hash(), compiled_prompt_sha256=hashlib.sha256(text.encode()).hexdigest())
+    if live_contract and scope_contract == LIVE_SCOPE_CONTRACT_V2:
+        decision["literal_scope_contract"] = scope_contract
     return text, decision
 
 
-def routed_v3_preflight(article, block, *, question_domain=None, budget=None):
+def routed_v3_preflight(article, block, *, question_domain=None, budget=None, live_contract=False, scope_contract="literal-experiment-scope-v1"):
     from code_engine.fulltext.fulltext_l1_v2 import token_budget_preflight, FulltextTokenBudget, estimate_tokens
     budget = budget or FulltextTokenBudget()
+    from code_engine.fulltext.fulltext_l1_v2 import validate_live_scope_contract
+    validate_live_scope_contract(scope_contract)
     check = token_budget_preflight(article, block, budget)
-    _, decision = prepare_v3_prompt(article, block, question_domain=question_domain)
+    legacy_prompt, decision = prepare_v3_prompt(article, block, question_domain=question_domain)
     overhead = estimate_tokens(guidance(decision))
+    contract_overhead = 0
+    if live_contract:
+        live_prompt, _ = prepare_v3_prompt(article, block, question_domain=question_domain, live_contract=True, scope_contract=scope_contract)
+        contract_overhead = max(0, estimate_tokens(live_prompt) - estimate_tokens(legacy_prompt))
+        overhead += contract_overhead
+    check['live_contract_fixed_overhead_token_estimate'] = contract_overhead
+    check['effective_safe_input_tokens'] = budget.safe_input_tokens + contract_overhead
     check.update(routing_profile=V3_PROFILE, routing_overhead_token_estimate=overhead,
                  input_token_estimate=check["input_token_estimate"] + overhead,
                  total_context_budget=check["total_context_budget"] + overhead)
-    if check["input_token_estimate"] > budget.safe_input_tokens:
+    if check["input_token_estimate"] > budget.safe_input_tokens + contract_overhead:
         check["preflight_reasons"] = sorted(set([*check["preflight_reasons"], "routed_safe_input_budget_exceeded"]))
         check["preflight_decision"] = "split_before_provider_call"
     if check["total_context_budget"] > budget.model_context_limit:

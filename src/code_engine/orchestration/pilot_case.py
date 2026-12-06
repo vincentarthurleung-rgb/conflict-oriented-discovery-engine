@@ -44,6 +44,8 @@ class PilotCaseExecutor:
             if request.get('resume_partial'):
                 original={k:v for k,v in request.items() if k!='resume_partial'}
                 previous=self._run_locked(original)
+                if hasattr(self.backend,'continue_work') and not self.backend.continue_work():
+                    return previous
                 revisions=self.root/('.'+cid+'_continuations');index=0
                 while (revisions/str(index)/cid/'review_package.json').exists():
                     previous=json.loads((revisions/str(index)/cid/'review_package.json').read_text());index+=1
@@ -54,10 +56,22 @@ class PilotCaseExecutor:
 
     def _run_locked(self,request):
         cid=request['case_id']
-        machine=request.get('execution_profile')=='machine-reviewed-v1'
+        machine=request.get('execution_profile') in ('machine-reviewed-v1','machine-reviewed-v2')
         if machine and not getattr(self.backend,'machine_reviewed',False):
             raise CaseIntegrity('machine_mode_requires_current_machine_backend_contract')
-        stages=STAGES_V7 if machine else STAGES if request.get('assessment_generation')=='native_source_assessment_generation_v1' else STAGES_V5
+        from code_engine.orchestration.pilot_delivery import STAGES_V10
+        layered=request.get('execution_profile')=='machine-reviewed-v2'
+        stages=STAGES_V10 if layered else STAGES_V7 if machine else STAGES if request.get('assessment_generation')=='native_source_assessment_generation_v1' else STAGES_V5
+        # Reject a delivery/execution contract mismatch before source or paid work.
+        # Recovery is a machine-mode contract; legacy development runs keep their
+        # original stage sequence and authority semantics.
+        consolidated=layered and request.get('recovery_contract')=='targeted_pipeline_recovery_v2'
+        contract_version=('case_stages_v11_consolidated_repair' if consolidated else 'case_stages_v10_scientific_layers' if layered else 'case_stages_v9_recovery' if request.get('recovery_contract') and machine else
+            'case_stages_v8' if request.get('exhaustive_phase') and machine else
+            'case_stages_v7' if machine else 'case_stages_v6' if stages==STAGES else 'case_stages_v5')
+        from code_engine.orchestration.pilot_delivery import expected_case_stages
+        if tuple(stages)!=expected_case_stages(contract_version):
+            raise CaseIntegrity('execution_delivery_stage_contract_mismatch')
         from code_engine.orchestration.pilot_dependencies import effective_dependencies
         dependencies=self.backend.dependency_manifest() if hasattr(self.backend,'dependency_manifest') else effective_dependencies(Path(__file__).resolve().parents[3],fixture=self.backend.fixture)
         inclusion_inputs=inclusion_input_identity(request)
@@ -125,10 +139,12 @@ class PilotCaseExecutor:
             durable(dest/'review_package.json',canonical_json(package)+'\n')
             durable(dest/'manual_review_queue.jsonl',''.join(canonical_json(r)+'\n' for r in case_review_rows(package)))
             return package
+        usage_before = self.budget.snapshot(cid)['requests']
         dest.mkdir();manifest={'case_id':cid,'question':request['question'],'scope':request.get('scope',{}),'evidence_mode':request['evidence_mode'],
                               'input_sha256':fingerprint,'historical_root':self.seen.root,'stages':[],
                               'sources':[],'has_deterministic_model_stubs':self.backend.fixture,'effective_dependencies_sha256':dependencies['sha256'],
-                              'terminal_state':None,'terminal_reason':None,'stage_contract_version':'case_stages_v9_recovery' if request.get('recovery_contract') else 'case_stages_v8' if request.get('exhaustive_phase') and machine else 'case_stages_v7' if machine else 'case_stages_v6' if stages==STAGES else 'case_stages_v5','effective_inclusion_inputs_sha256':inclusion_inputs,'effective_comparison_inputs_sha256':comparison_inputs,'effective_semantic_grounding_inputs_sha256':semantic_inputs,'native_representation_inputs_sha256':native_inputs,'derived_execution_dependencies_sha256':derived_dependencies,'scientific_question_identity':question_identity(request),'continuation_of_package_sha256':request.get('continuation_of_package_sha256')}
+                              'terminal_state':None,'terminal_reason':None,'stage_contract_version':contract_version,'effective_inclusion_inputs_sha256':inclusion_inputs,'effective_comparison_inputs_sha256':comparison_inputs,'effective_semantic_grounding_inputs_sha256':semantic_inputs,'native_representation_inputs_sha256':native_inputs,'derived_execution_dependencies_sha256':derived_dependencies,'scientific_question_identity':question_identity(request),'continuation_of_package_sha256':request.get('continuation_of_package_sha256')}
+        if machine:manifest['execution_profile']=request['execution_profile']
         durable(dest/'manifest.progress.json',canonical_json(manifest)+'\n')
         artifacts=[];pairs=[];comparison=None;tip=fingerprint;active=None;active_window=None;source_plans={};window_states={};all_records=[];sources=[];inclusion=InclusionLedger(request);paper_decisions={};asset_captures=[];context_assets=[];joint_candidates=[];claims=[]
         def save(name,value):
@@ -161,6 +177,9 @@ class PilotCaseExecutor:
                                 'DONE' if status in ('processed','not_applicable') else 'EXCLUDED' if status=='scientifically_excluded' else
                                 'FAILED' if status in ('failed','failed_validation') else 'PENDING',state.get('reason'))
             manifest['fulltext_coverage']={pmc:window_coverage(plan,window_states[pmc]) for pmc,plan in source_plans.items()}
+            if consolidated:
+                from code_engine.fulltext.source_window_replanning import replanning_status
+                manifest['source_replanning']={pmc:replanning_status(plan,window_states[pmc]) for pmc,plan in source_plans.items()}
             for pmc,cov in manifest['fulltext_coverage'].items():durable(dest/(pmc+'_source_window_coverage.json'),canonical_json(cov)+'\n')
             durable(dest/'manifest.progress.json',canonical_json(manifest)+'\n')
         def window_failure(stage,b,error):
@@ -199,7 +218,7 @@ class PilotCaseExecutor:
                 from code_engine.research.paid_io import recover_cache,next_action,trace_attempt,dispatch,protect_result
                 logical=stage+':'+key+(':'+content_hash(identity) if machine else '')
                 if hasattr(self.budget,'isolation'):self.budget.isolation.assert_logical_allowed(logical)
-                reserved_rid=recover_cache(self.model_cache,cache_key,self.budget,identity,logical_id=logical)
+                reserved_rid=recover_cache(self.model_cache,cache_key,self.budget,identity,logical_id=logical,request_body=body)
                 cached=self.model_cache.load(cache_key,reserved_request_id=reserved_rid)
                 if cached is not None:
                     if cached.get('raw_request_identity')!=identity or cached.get('settlement')!='verified':raise CaseIntegrity('raw_provider_cache_binding_mismatch')
@@ -311,7 +330,9 @@ class PilotCaseExecutor:
                 from code_engine.research.machine_policy import validate_policy
                 from code_engine.research.machine_authority import current_authority
                 validate_policy(self.budget.config)
-                if current_authority() is None or current_authority().fixture!=self.backend.fixture:raise CaseIntegrity('machine_authority_runtime_required')
+                authority=current_authority()
+                if authority is None or authority.fixture!=self.backend.fixture:raise CaseIntegrity('machine_authority_runtime_required')
+                if layered and authority.policy['version']!=2:raise CaseIntegrity('layered_contract_requires_v2_authority')
             for stage in stages[:-2]:
                 active=stage;stage_started=time.monotonic()
                 if request.get('retained_record_manifest') and stage in ('immutable_handoff','builder_v4','quality_v2'):
@@ -416,6 +437,11 @@ class PilotCaseExecutor:
                     for b in bundles:
                         try:
                             source_pmc=source_work_key(b['source']['identity'])
+                            if consolidated and b.get('window',{}).get('source_planning_status')=='SOURCE_REPLAN_REQUIRED':
+                                window_states[source_pmc][b['window']['window_id']]={k:{'status':'source_constraint',
+                                    'reason':b['window']['source_constraint_reason']} for k in ('builder_v4','quality_v2','experimental_v3_core')}
+                                window_progress()
+                                continue
                             if paper_decisions.get(source_pmc,{}).get('decision')=='EXCLUDED':
                                 if b.get('window'):
                                     window_states[source_pmc][b['window']['window_id']]={k:{'status':'scientifically_excluded','reason':paper_decisions[source_pmc]['reason']} for k in ('builder_v4','quality_v2','experimental_v3_core')};window_progress()
@@ -432,11 +458,25 @@ class PilotCaseExecutor:
                     for b,bm,br in builders:
                         try:
                             pmc=source_work_key(b['source']['identity']);active_window=(pmc,b['window']['window_id']) if 'window' in b else None;key=pmc+'_'+b['window']['window_id'] if 'window' in b else pmc
-                            if not json.loads(br['choices'][0]['message']['content'])['candidates']:
+                            from code_engine.orchestration.pilot_replay import validate_complete_builder_quality_input
+                            parsed=(validate_complete_builder_quality_input(b,bm,br,expected_model=self.backend.pricing.get('builder_v4',{}).get('model'))
+                                    if getattr(self.backend,'live_quality_contract',False) else json.loads(br['choices'][0]['message']['content']))
+                            if not parsed['candidates']:
                                 if active_window:window_states[pmc][active_window[1]][stage]={'status':'not_applicable','reason':'No Builder candidates; frozen Quality requires 1–3, no Quality call or fabricated PASS'};window_progress()
                                 continue
-                            qm=self.backend.quality_request(b,bm,br);qr=model(stage,key,qm['request'])
-                            projection=project_quality_accepted_builder_claims(document=b['document'],private_source_token=b['token'],source_identity=b['source']['identity'],private_identity=b['private_identity'],builder_request_manifest=bm,builder_response_raw=canonical_json(br).encode(),builder_response_sha256=content_hash(br),quality_request_manifest=qm,quality_response_raw=canonical_json(qr).encode(),quality_response_sha256=content_hash(qr))
+                            qm=self.backend.quality_request(b,bm,br)
+                            from code_engine.orchestration.pilot_replay import QualityNoReviewableCandidates
+                            if isinstance(qm,QualityNoReviewableCandidates):
+                                save(key+'_quality_not_applicable.json',qm.audit)
+                                if active_window:
+                                    window_states[pmc][active_window[1]][stage]={'status':'not_applicable','reason':qm.audit['reason'],'disposition_contract':qm.audit['schema_version']};window_progress()
+                                continue
+                            qr=model(stage,key,qm['request'])
+                            project_claims=project_quality_accepted_builder_claims
+                            if consolidated and qm.get('source_quote_localization_policy')=='segmented_quality_evidence_v1':
+                                from code_engine.construction.segmented_quality_bridge import project_segmented_quality_accepted_builder_claims
+                                project_claims=project_segmented_quality_accepted_builder_claims
+                            projection=project_claims(document=b['document'],private_source_token=b['token'],source_identity=b['source']['identity'],private_identity=b['private_identity'],builder_request_manifest=bm,builder_response_raw=canonical_json(br).encode(),builder_response_sha256=content_hash(br),quality_request_manifest=qm,quality_response_raw=canonical_json(qr).encode(),quality_response_sha256=content_hash(qr))
                             for claim in projection['claims']:
                                 if '█' in canonical_json(claim.get('builder_candidate',{})):raise ValueError('masked_identity_span_is_not_verbatim_scientific_evidence')
                                 if request['evidence_mode']=='authorized_new_pilot':self.seen.check_candidate(claim['candidate_id'],content_hash(claim['builder_candidate']))
@@ -467,6 +507,11 @@ class PilotCaseExecutor:
                         source_map={source_work_key(s['identity']):s for s in sources}
                         for r in records:
                             if source_work_key(r['source']['identity']) not in source_map:raise CaseIntegrity('retained_record_source_not_selected')
+                            if consolidated:
+                                r['source_scope_context_contract']='noncitable_source_scope_context_v1'
+                                for permission in ('experimental_fact_authorization','machine_review_authorization','context_review_authorization'):
+                                    r.pop(permission,None)
+                                    r.get('prepared',{}).pop(permission,None)
                             formal=json.loads(r['core'].read_text())['ExperimentalObservationV3']
                             r['inclusion']=inclusion.decide(r['source'],scope_level='observation',scope_identity=formal['observation_id'],observation=formal)
                     for s in ([] if request.get('retained_record_manifest') else sources):
@@ -475,6 +520,10 @@ class PilotCaseExecutor:
                         if request['evidence_mode']=='authorized_new_pilot':self.seen.check_source(s['identity'],binding={**s['binding'],'article_path':s['article_path']},case_id=s.get('exposure_work_id',cid))
                         extracted=[]
                         for window in source_plans.get(pmc,{}).get('windows',[None]):
+                            if consolidated and window and window.get('source_planning_status')=='SOURCE_REPLAN_REQUIRED':
+                                continue
+                            if window and window_states[pmc][window['window_id']].get('quality_v2',{}).get('disposition_contract')=='quality_candidate_disposition_v1':
+                                window_states[pmc][window['window_id']][stage]={'status':'not_applicable','reason':'No reviewable Builder candidates after existing gates; no extraction or PASS invented'};window_progress();continue
                             if window and any(window_states[pmc][window['window_id']][prior]['status'] in ('failed','failed_validation','pending') for prior in ('builder_v4','quality_v2')):
                                 window_states[pmc][window['window_id']][stage]={'status':'pending','reason':'Upstream window failed; other windows continue'};window_progress();continue
                             try:
@@ -501,6 +550,8 @@ class PilotCaseExecutor:
                                     joint_candidates.append(joint)
                                     save(key+'_joint_extraction_v2_candidate.json',joint)
                                 if window:window_states[pmc][window['window_id']][stage]={'status':'failed_validation' if (out or {}).get('assembly_failures') or (out or {}).get('incomplete',{}).get('rejected') or (out or {}).get('incomplete',{}).get('provider_parse_error') else 'processed','reason':'Actual response retained; parse/assembly failures do not imply source completion','rejected_observations':len((out or {}).get('incomplete',{}).get('rejected',[])),'output_state':'empty' if out is not None and 'formal_v3' in out.get('incomplete',{}) and not out.get('incomplete',{}).get('formal_v3',{}).get('experimental_observations') and not out.get('records') and not out.get('core_utf8') and not out.get('incomplete',{}).get('rejected') and not out.get('incomplete',{}).get('provider_parse_error') else 'nonempty_or_unresolved'};window_progress()
+                                if layered and out and out.get('evidence_recovery'):
+                                    save(key+'_evidence_recovery_candidates.json',out['evidence_recovery'])
                                 if out and out.get('records'):extracted.extend(out['records'])
                                 if out and 'core_utf8' in out:extracted.append(out)
                                 if not out or out.get('incomplete') or not ('core_utf8' in out or out.get('records')):
@@ -525,6 +576,7 @@ class PilotCaseExecutor:
                                     path=save(record_key+'_V3_'+name+'.json',material[field]);pins[name]={'path':str(path.resolve()),'sha256':file_hash(path)}
                                 lineage={**pins,**{k:material[k] for k in ('hydration_context','source_blocks','window')}}
                             records.append({'source':s,'record_key':record_key,'packet':packet,'core':core,'prompt':prompt,'prepared':prepared,'v3_lineage':lineage,'native_representation_binding':out.get('native_representation_binding'),'extraction_asset_capture':out.get('extraction_asset_capture')})
+                            if consolidated:records[-1]['source_scope_context_contract']='noncitable_source_scope_context_v1'
                             if request.get('preserve_extraction_assets'):
                                 from code_engine.orchestration.pilot_context_assets import materialize_native_context
                                 try:
@@ -532,6 +584,7 @@ class PilotCaseExecutor:
                                     context_assets.append({'observation_id':formal['observation_id'],'pin':records[-1]['context_asset_pin'],
                                         'coverage':context['coverage'],'authority':context['authority'],'formal_context_status':context['formal_context_status']})
                                 except (ValueError,KeyError,TypeError,IndexError,OSError) as error:
+                                    if layered and isinstance(error,OSError):raise
                                     context_assets.append({'observation_id':formal['observation_id'],'status':'INVALID_SOURCE_BOUND_CONTEXT','reason':sanitized_exception(error)['exception_chain'][0]['message']})
                                 durable(dest/'context_assets_summary.json',canonical_json({'schema_version':'pilot_context_assets_summary_v1','observations':context_assets,'scientific_authorization':False})+'\n')
                             obs_decision=inclusion.decide(s,scope_level='observation',scope_identity=formal['observation_id'],observation=formal)
@@ -553,8 +606,9 @@ class PilotCaseExecutor:
                             candidate=generate_inclusion(request,r)
                             if 'scientific_inclusion_model' in request['model_stages']:
                                 from code_engine.orchestration.pilot_assessment_generation import inclusion_model_payload,accept_inclusion_proposal
-                                raw=model('scientific_inclusion_model',r['record_key'],inclusion_model_payload(request,r,candidate))
-                                candidate=accept_inclusion_proposal(candidate,raw)
+                                inclusion_contract='v3' if consolidated else 'v2' if layered else 'v1'
+                                raw=model('scientific_inclusion_model',r['record_key'],inclusion_model_payload(request,r,candidate,contract_version=inclusion_contract))
+                                candidate=accept_inclusion_proposal(candidate,raw,contract_version=inclusion_contract)
                             # Existing B3 validator remains the decision producer.
                             inclusion.assessments=[a for a in inclusion.assessments if not (a.get('scope_level')=='observation' and a.get('scope_identity')==candidate['scope_identity'])]
                             inclusion.assessments.append(candidate);generated.append(candidate)
@@ -562,7 +616,8 @@ class PilotCaseExecutor:
                             r['inclusion']=inclusion.decide(r['source'],scope_level='observation',scope_identity=formal['observation_id'],observation=formal)
                             if r['inclusion']['assessment_state']!='ASSESSED':invalid.append({'observation_id':formal['observation_id'],'reason':r['inclusion']['reason']})
                         except (ValueError,KeyError,TypeError,IndexError,OSError) as error:
-                            r['inclusion']={**r['inclusion'],'assessment_state':'INVALID_ASSESSMENT','decision':'UNCERTAIN','downstream_processing_permitted':False,'reason':sanitized_exception(error)['exception_chain'][0]['message']}
+                            if layered and isinstance(error,OSError):raise
+                            r['inclusion']={**r['inclusion'],'assessment_state':'INVALID_ASSESSMENT','decision':'UNCERTAIN','downstream_processing_permitted':False,**({'failure_class':'TECHNICAL_CONTRACT_FAILURE'} if layered else {}),'reason':sanitized_exception(error)['exception_chain'][0]['message']}
                             r['inclusion']['revision_identity']='scientific_inclusion_revision:'+content_hash({k:v for k,v in r['inclusion'].items() if k!='revision_identity'})
                             inclusion.rows.append(r['inclusion'])
                             invalid.append({'record_key':r['record_key'],'reason':type(error).__name__+':'+str(error)})
@@ -579,6 +634,14 @@ class PilotCaseExecutor:
                     from code_engine.research.machine_pipeline import prepare_records
                     value=prepare_records(records,model,dest)
                     manifest['machine_admission_summary']=value
+                elif stage=='machine_experimental_fact_publication':
+                    from code_engine.research.machine_authority import current_authority
+                    from code_engine.research.machine_publication import PublicationStore
+                    auth=current_authority()
+                    publisher=PublicationStore(auth.root.parent/('machine_results_offline' if auth.fixture else 'machine_results'),auth)
+                    value=publisher.publish_facts(all_records or records)
+                    manifest['experimental_fact_publication_summary']=value
+                    save('experimental_fact_publication.json',value)
                 elif stage=='source_grounded_linkage':
                     if machine:
                         event(stage,'skipped','Machine mode materializes only authenticated dual source-cited review links.');continue
@@ -623,7 +686,7 @@ class PilotCaseExecutor:
                     save('linkage_stage_summary.json',{'schema_version':LINKAGE_VERSION,'records':summaries,'model_execution_configured':stage in request['model_stages'],'scientific_authorization':False})
                     value={'records':summaries,'materialized_links':0,'independent_scientific_authorization':False}
                 elif stage=='ai_review':
-                    if request.get('execution_profile')=='machine-reviewed-v1':
+                    if request.get('execution_profile') in ('machine-reviewed-v1','machine-reviewed-v2'):
                         event(stage,'skipped','Machine mode uses the separate authenticated System A review stage.');continue
                     if stage not in request['model_stages']:
                         event(stage,'skipped','No AI review configured; no synthetic review substituted.');continue
@@ -820,7 +883,10 @@ class PilotCaseExecutor:
                 identity={k:metadata.get(k) for k in ('pmid','pmcid','doi')}
                 if str(identity.get('pmcid') or identity.get('pmid') or identity.get('doi')) not in {str(r['source_identity'].get('pmcid') or r['source_identity'].get('pmid') or r['source_identity'].get('doi')) for r in inclusion.export()['rows'] if r['scope_level']=='paper'}:inclusion.decide({'identity':identity,'access_state':entry.get('status','not_yet_acquired'),'retrieval_eligibility':entry.get('decision','not_assessed')})
             except (ValueError,TypeError):pass
-        manifest['_model_usage_rows']=self.budget.snapshot(cid)['requests']
+        from code_engine.research.execution_accounting import ledger_delta
+        accounting=ledger_delta(usage_before,self.budget.snapshot(cid)['requests'])
+        manifest['execution_accounting']={k:v for k,v in accounting.items() if k!='new_dispatch_rows'}
+        manifest['_model_usage_rows']=accounting['new_dispatch_rows']
         if request.get('exhaustive_phase'):manifest['exhaustive_scientific_inclusion']=inclusion.export()['rows']
         manifest['scientific_inclusion_summary']=coverage_accounting(manifest,inclusion.export()['rows'],all_records,source_plans,window_states,dest)
         manifest.pop('_model_usage_rows',None)

@@ -89,6 +89,35 @@ def _row(budget, request_id):
     return rows[0]
 
 
+def _verified_download_projection(case_root, downloaded, artifact, source_hash):
+    """Recognize a pinned local view only through its verified original XML.
+
+    Selection packages bind the blinded view, whereas the download ledger binds
+    the unprojected article. Neither hash is interchangeable with the other.
+    This read-only check grants quarantine only, never scientific authority.
+    """
+    from .blind_source_projection import verify_projection, OWN_IDENTITY_VERSION, TABLE_IDENTITY_VERSION
+
+    root = case_root / "source_views"
+    for candidate in root.glob("*/article_text.json"):
+        candidate = _inside(candidate, root)
+        if file_hash(candidate) != source_hash:
+            continue
+        projected = _read(candidate)
+        if projected.get("blinding_projection_version") not in (OWN_IDENTITY_VERSION, TABLE_IDENTITY_VERSION):
+            raise BudgetStop("isolation_source_projection_contract_required")
+        original, mapping = verify_projection(projected)
+        handoff = artifact["handoff"]
+        if (source_aliases(projected) != source_aliases(downloaded)
+                or Path(original["original_xml_path"]).resolve() != Path(downloaded["original_xml_path"]).resolve()
+                or original["original_xml_sha256"] != downloaded["original_xml_sha256"]
+                or mapping["handoff_sha256"] != handoff["sha256"]
+                or file_hash(handoff["path"]) != handoff["sha256"]):
+            raise BudgetStop("isolation_source_projection_lineage_drift")
+        return
+    raise BudgetStop("isolation_source_download_hash_drift")
+
+
 def _validated_source_lineage(case_root, source):
     """Bind package aliases to the original verified download, not CLI claims."""
     aliases = source_aliases(source["identity"])
@@ -102,11 +131,13 @@ def _validated_source_lineage(case_root, source):
                 raise BudgetStop("isolation_verified_source_download_required")
             artifact = json.loads(matches[0]["artifact"])
             source_hash = source["source_sha256"]
-            if artifact.get("source_sha256") != source_hash or file_hash(artifact["article_path"]) != source_hash:
+            if file_hash(artifact["article_path"]) != artifact.get("source_sha256"):
                 raise BudgetStop("isolation_source_download_hash_drift")
             article = _read(artifact["article_path"])
             if source_aliases(article) != aliases:
                 raise BudgetStop("isolation_source_alias_mismatch")
+            if artifact["source_sha256"] != source_hash:
+                _verified_download_projection(case_root, article, artifact, source_hash)
     except (OSError, sqlite3.Error, KeyError, ValueError) as error:
         raise BudgetStop("isolation_verified_source_lineage_required") from error
     return aliases
@@ -302,7 +333,7 @@ class IsolationRegistry:
                 raise QuarantinedWork("publication_lineage_quarantined:" + record["request"]["request_id"])
 
 
-def _verified_response(budget, request_id, evidence_root, expected_identity=None):
+def _verified_response(budget, request_id, evidence_root, expected_identity=None, *, request_body=None):
     from code_engine.orchestration.pilot_attempt_evidence import read_verified
     if Path(evidence_root).resolve() != Path(budget.path).resolve().parent / "attempt_evidence":
         raise BudgetStop("reconciliation_controlled_evidence_root_required")
@@ -311,6 +342,19 @@ def _verified_response(budget, request_id, evidence_root, expected_identity=None
     binding = evidence["binding"]
     identity = evidence["request_identity"]
     body = evidence["request_body"]
+    # Redaction is intentional and immutable. Reconstruct only an in-memory
+    # request from exact candidate bytes authenticated by the original HMAC
+    # binding, never from a cache's self-reported verification flag.
+    if request_body is not None:
+        if (expected_identity is None or not isinstance(request_body, dict)
+                or digest(expected_identity) != binding.get("request_identity_sha256")
+                or digest(request_body) != binding.get("request_body_sha256")
+                or expected_identity.get("body_sha256") != digest(request_body)):
+            raise BudgetStop("recovery_original_request_binding_mismatch")
+        identity = expected_identity
+        body = request_body
+        evidence = {**evidence, "request_identity": identity, "request_body": body,
+                    "request_material_authenticated_reconstruction": not evidence["request_material_original"]}
     model = budget.models[row["model_key"]]
     raw_bound = row["logical_id"].endswith(":" + digest(identity))
     planner_bound = (row["model_key"] == "planner" and row["logical_id"] == "planner:" +
@@ -322,7 +366,7 @@ def _verified_response(budget, request_id, evidence_root, expected_identity=None
             or binding.get("request_body_sha256") != digest(body)
             or identity.get("body_sha256") != digest(body) or not (raw_bound or planner_bound)):
         raise BudgetStop("reconciliation_transport_binding_mismatch")
-    if evidence.get("verified_transport_original") is not True or evidence.get("request_material_original") is not True:
+    if evidence.get("verified_transport_original") is not True or not (evidence.get("request_material_original") is True or evidence.get("request_material_authenticated_reconstruction") is True):
         raise BudgetStop("reconciliation_original_transport_evidence_required")
     raw = evidence.get("raw_provider_response")
     response = evidence.get("response", {})
@@ -384,13 +428,16 @@ def reconcile_request(budget, request_id, *, evidence_root, expected_identity=No
             "ledger_changed": changed, "usage": usage, "evidence_binding": evidence["binding"]}
 
 
-def recover_settled_response(budget, request_id, *, evidence_root, expected_identity=None):
+def recover_settled_response(budget, request_id, *, evidence_root, expected_identity=None, request_body=None):
     """Return exact authenticated response material after a cache-write crash.
 
     The caller writes its existing cache format under its usual request lock.
+    A redacted trace can use a candidate original request body only when both
+    request digests match the authenticated original binding. No trace changes.
     This primitive never dispatches, clears a pending marker, or grants review.
     """
-    row, evidence, usage, amount = _verified_response(budget, request_id, evidence_root, expected_identity)
+    row, evidence, usage, amount = _verified_response(budget, request_id, evidence_root, expected_identity,
+                                                       request_body=request_body)
     if (row["state"] != "SETTLED" or row["charged"] != amount
             or row["input_tokens"] != usage["input_tokens"] or row["output_tokens"] != usage["output_tokens"]):
         raise BudgetStop("recovery_verified_settled_receipt_required")

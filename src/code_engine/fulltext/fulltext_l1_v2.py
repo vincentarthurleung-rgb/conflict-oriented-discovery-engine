@@ -28,6 +28,7 @@ from code_engine.schemas.fulltext_observation import (
 )
 from code_engine.schemas.fulltext_observation_draft import (
     DRAFT_SCHEMA_VERSION, FulltextL1DraftResponse, fulltext_l1_draft_prompt_examples,
+    LIVE_DRAFT_SCHEMA_VERSION, FulltextL1DraftResponseV4, live_draft_prompt_examples, live_draft_response_schema,
 )
 from code_engine.fulltext.fulltext_l1_draft_hydration_v3 import (
     COMPLETENESS_POLICY_VERSION, HYDRATOR_VERSION, DraftHydrationV3Error,
@@ -40,7 +41,8 @@ from code_engine.extraction_assets.adapters import raw_response_sink
 V2_SCHEMA_VERSION = "fulltext_l1_experimental_observation_schema_v2"
 SCHEMA_VERSION = "fulltext_l1_experimental_observation_schema_v3"
 PROMPT_VERSION = "fulltext_experimental_observation_prompt_v8_results_anchor_contract"
-PARSER_VERSION = "fulltext_experimental_observation_draft_parser_v1"
+LIVE_PROMPT_VERSION = "fulltext_experimental_observation_prompt_v9_relation_evidence_contract"
+PARSER_VERSION = "fulltext_experimental_observation_draft_parser_v2_version_dispatch"
 EXTRACTOR_VERSION = "fulltext_l1_extractor_v2"
 DEFAULT_MAX_TOKENS = 32_768
 MIN_MAX_TOKENS = 1_024
@@ -55,6 +57,7 @@ MAX_CHILDREN_PER_PARENT = 48
 MINIMUM_CHILD_INPUT_TOKENS = 80
 TOKEN_ESTIMATOR_VERSION = "conservative_unicode_chars_v1"
 CACHE_IDENTITY_VERSION = "fulltext_l1_v2_cache_identity_v6_results_anchor_contract"
+LIVE_CACHE_IDENTITY_VERSION = "fulltext_l1_v2_cache_identity_v7_relation_evidence_contract"
 DEFAULT_THINKING_MODE: ThinkingMode = "disabled"
 PROMPT_RULES = (
     "Use only the supplied full-text block. External biological knowledge is forbidden.",
@@ -265,6 +268,152 @@ FULLTEXT_BLOCK:
 {anchored_text}"""
 
 
+def live_schema_hash():
+    return _hash(live_draft_response_schema())
+
+
+LIVE_SCOPE_CONTRACT_V1 = "literal-experiment-scope-v1"
+LIVE_SCOPE_CONTRACT_V2 = "literal-experiment-scope-v2"
+LIVE_SCOPE_CONTRACTS = (LIVE_SCOPE_CONTRACT_V1, LIVE_SCOPE_CONTRACT_V2)
+
+
+def validate_live_scope_contract(value):
+    if not isinstance(value, str) or value not in LIVE_SCOPE_CONTRACTS:
+        raise ValueError("unknown_live_experiment_scope_contract")
+    return value
+
+
+def build_live_draft_prompt(candidate, block, *, scope_contract=LIVE_SCOPE_CONTRACT_V1):
+    """Render a future request under an explicit, frozen scope contract.
+
+    V1 is byte-identical to the already dispatched V4 prompt, allowing exact raw
+    reuse on resume. V2 adds scope/exposure instructions for explicitly selected
+    future requests. It neither rewrites retained raw responses nor grants fact,
+    causal or publication authority. Changing this selector does not authorize
+    a third attempt or reset any logical/source request attempt allowance.
+    The caller must preserve its frozen selector and existing financial guards.
+    """
+    validate_live_scope_contract(scope_contract)
+    text = build_prompt(candidate, block).replace(DRAFT_SCHEMA_VERSION, LIVE_DRAFT_SCHEMA_VERSION)
+    contract = ("OUTPUT_JSON_SCHEMA:\n" + json.dumps(live_draft_response_schema(), ensure_ascii=False, separators=(",", ":"))
+                + "\nCandidate relation evidence is optional candidate material. Prefer candidate_relation.evidence; "
+                  "evidence_references or direct evidence_anchor_ids are explicit alternative representations, "
+                  "never combine representations. These references grant no causal or scientific authority. "
+                  "Keep agent_or_drug_mention, intervention_target_mention, control_arm_raw, outcome_mention, "
+                  "and assay_or_readout_raw as literal source names, never expanded or inferred prose. "
+                  "Bind each intervention and measurement to its own evidence anchors. "
+                  "Bind controls and comparison roles to explicit experimental evidence; use null when unsupported.\nRules:")
+    if scope_contract == LIVE_SCOPE_CONTRACT_V2:
+        scope_rules = (
+            "EXPERIMENT_SCOPE_AND_EXPOSURE_CONTRACT literal-experiment-scope-v2\n"
+            "Use only explicit source bindings for the current study. A statement about a cited or prior study "
+            "does not become a current-study experiment because it appears in a Results section. Keep statement_role "
+            "current_study_experiment, background, review, methods_only or unknown as supported; do not invent a result.\n"
+            "One observation belongs to one explicitly identifiable experimental comparison and measured endpoint. "
+            "Keep cell lines, culture systems, experiment labels and figure/table panels separate. "
+            "A caption naming two cell lines does not assign every panel to both lines. A Methods paragraph "
+            "describing several systems does not assign its conditions to each Results claim. "
+            "Do not copy a cell line, treatment, dose, duration, comparator, assay or result from another panel, "
+            "experimental arm, study or endpoint. If a source statement reports an aggregate across systems, "
+            "retain its actual aggregate scope; do not create system-specific results. If the binding is unresolved, "
+            "keep the affected raw field null and explain the missing binding in extraction_warnings_raw.\n"
+            "Keep the complete tested arm and reference arm, including explicitly reported shared co-treatments, "
+            "vehicles, carriers, transfection agents, lipoplex conditions and other components. A drug observed "
+            "only in a co-treatment or transfection setting is not a monotherapy observation. Preserve each "
+            "reported intervention component with its own source evidence. Shared context is not permission "
+            "to attribute the combination response to one component or infer an untested single-agent effect. "
+            "agent_or_drug_mention must be the literal source name explicitly assigned to that arm. "
+            "Do not expand a compound class, abbreviation or research-question seed into an unnamed drug; "
+            "retain the reported class/abbreviation or null when no name is given. Keep interpretation separate.\n"
+            "For each intervention, duration_raw means its explicitly supported exposure interval in that arm. "
+            "Cell seeding time, pre-culture duration, cell age, time before treatment, post-treatment recovery, "
+            "washout and assay/readout collection time are different temporal roles. Do not copy any of them "
+            "into duration_raw unless the source explicitly states that it is also the intervention exposure. "
+            "A measurement taken a stated time after seeding does not establish drug exposure duration. "
+            "If the source names an exposure time without connecting it to this intervention, cell line and panel, "
+            "set duration_raw=null. Preserve other reported timing as separately supported raw setup context "
+            "or extraction_warnings_raw; never synthesize a treatment duration by subtracting timestamps.\n"
+            "Bind observed_result and direction to the result anchor for that exact arm, panel, system and endpoint. "
+            "Bind intervention components, drug dose and exposure duration to their own matching evidence; "
+            "explicit figure/panel or experimental identifiers must support Methods-to-Results associations. "
+            "Cell viability, proliferation, marker staining and apoptosis are different endpoints. "
+            "An assay name or another endpoint is not a reported viability result. Absence of significance, "
+            "zero effect and unknown direction remain distinct.\n"
+        )
+        # Fictional complete schema example, unrelated to the user's materials.
+        # Raw labels, quantities and timing roles are contained in these example
+        # spans only. Its invented anchors must never be used for actual input.
+        example_spans = [
+            {"anchor_id": "scope_example:S0001", "source_role": "CURRENT_RESULTS",
+             "text": "In this study's in vitro experiment in panel A, Line-U cell viability decreased after drug treatment with Compound R at 13 nM for 7 h versus vehicle."},
+            {"anchor_id": "scope_example:S0002", "source_role": "LINKED_METHODS",
+             "text": "For panel A, Line-U cells were seeded 11 h before drug treatment. Both arms received co-treatment with lipoplex. The viability readout was collected 3 h after treatment ended."},
+            {"anchor_id": "scope_example:S0003", "source_role": "CURRENT_RESULTS",
+             "text": "In this study's panel B, Compound R increased marker staining in Line-V cells; drug exposure time was not reported."},
+        ]
+        def evidence(anchor, purpose):
+            return {"evidence_anchor_ids": [anchor], "span_type": purpose,
+                    "model_selected_excerpt_raw": None}
+        first = {
+            "experiment": {"experiment_label_raw": "panel A", "evidence_family_label_raw": "panel A",
+                           "design_type_raw": "in vitro", "model_system_raw": "Line-U",
+                           "cell_line_or_type_raw": "Line-U", "comparison_arm_raw": "Compound R",
+                           "control_arm_raw": "vehicle"},
+            "interventions": [
+                {"role_raw": "primary", "intervention_type_raw": "drug treatment", "agent_or_drug_mention": "Compound R",
+                 "dose_raw": "13 nM", "duration_raw": "7 h", "evidence": evidence("scope_example:S0001", "intervention")},
+                {"role_raw": "secondary", "intervention_type_raw": "co-treatment", "agent_or_drug_mention": "lipoplex",
+                 "dose_raw": None, "duration_raw": None, "evidence": evidence("scope_example:S0002", "intervention")},
+            ],
+            "combination_mode_raw": "co-treatment",
+            "measurement": {"measurement_dimension_raw": "viability", "outcome_mention": "cell viability",
+                            "assay_or_readout_raw": "viability readout", "endpoint_raw": "cell viability",
+                            "evidence": {"evidence_anchor_ids": ["scope_example:S0001", "scope_example:S0002"],
+                                         "span_type": "measurement", "model_selected_excerpt_raw": None}},
+            "observation": {"observed_result": "Line-U cell viability decreased after drug treatment with Compound R at 13 nM for 7 h versus vehicle",
+                            "comparison_raw": "versus vehicle", "lexical_direction_raw": "decreased",
+                            "evidence": evidence("scope_example:S0001", "observation")},
+            "candidate_relation": {"subject_mention": "Compound R", "object_mention": "cell viability",
+                                   "relation_wording_raw": "decreased", "lexical_direction_raw": "decreased",
+                                   "evidence_design_raw": "drug treatment"},
+            "statement_role": "current_study_experiment",
+            "evidence_references": [evidence("scope_example:S0001", "observation"), evidence("scope_example:S0002", "methods")],
+            "extraction_warnings_raw": ["11 h is pre-treatment seeding context; 3 h is post-treatment readout timing. Neither is drug exposure.",
+                                        "Both tested and reference arms have lipoplex co-treatment; this is not a monotherapy result."],
+        }
+        second = {
+            "experiment": {"experiment_label_raw": "panel B", "evidence_family_label_raw": "panel B",
+                           "design_type_raw": "unknown", "model_system_raw": "Line-V", "cell_line_or_type_raw": "Line-V",
+                           "comparison_arm_raw": "Compound R", "control_arm_raw": None},
+            "interventions": [{"role_raw": "primary", "intervention_type_raw": None, "agent_or_drug_mention": "Compound R",
+                               "dose_raw": None, "duration_raw": None, "evidence": evidence("scope_example:S0003", "intervention")}],
+            "combination_mode_raw": "unknown",
+            "measurement": {"measurement_dimension_raw": "marker staining", "outcome_mention": "marker staining",
+                            "endpoint_raw": "marker staining", "assay_or_readout_raw": None,
+                            "evidence": evidence("scope_example:S0003", "measurement")},
+            "observation": {"observed_result": "Compound R increased marker staining in Line-V cells",
+                            "comparison_raw": None, "lexical_direction_raw": "increased",
+                            "evidence": evidence("scope_example:S0003", "observation")},
+            "candidate_relation": {"subject_mention": "Compound R", "object_mention": "marker staining",
+                                   "relation_wording_raw": "increased", "lexical_direction_raw": "increased"},
+            "statement_role": "current_study_experiment",
+            "evidence_references": [evidence("scope_example:S0003", "observation")],
+            "extraction_warnings_raw": ["Panel B has no bound exposure duration, dose or control. Do not import panel A's timing, control, lipoplex condition or cell-viability endpoint."],
+        }
+        example = FulltextL1DraftResponseV4.model_validate({
+            "schema_version": LIVE_DRAFT_SCHEMA_VERSION, "experimental_observations": [first, second],
+        }).model_dump(mode="json")
+        contract = contract.removesuffix("Rules:") + scope_rules + (
+            "FICTIONAL_SCOPE_EXAMPLE_SOURCE_JSON:\n"
+            + json.dumps(example_spans, ensure_ascii=False, separators=(",", ":"))
+            + "\nFICTIONAL_SCOPE_EXAMPLE_OUTPUT_JSON:\n"
+            + json.dumps(example, ensure_ascii=False, separators=(",", ":"))
+            + "\nThis fictional example illustrates field binding only. Do not extract these invented observations or "
+              "use scope_example anchors in the actual response. Only the supplied FULLTEXT_BLOCK is evidence.\nRules:"
+        )
+    return text.replace("Rules:", contract, 1)
+
+
 def resolve_max_tokens(value: int | str | None = None) -> int:
     """Resolve explicit Fulltext L1 output budget with fail-fast bounds."""
     raw = value if value is not None else os.getenv("FULLTEXT_L1_V2_MAX_TOKENS", DEFAULT_MAX_TOKENS)
@@ -464,7 +613,24 @@ def parse_draft_response(response: Any) -> FulltextL1DraftResponse:
     response, _ = split_transport_metadata(response)
     if isinstance(response, str):
         response = json.loads(response)
-    return FulltextL1DraftResponse.model_validate(response)
+    model = FulltextL1DraftResponseV4 if isinstance(response, dict) and response.get("schema_version") == LIVE_DRAFT_SCHEMA_VERSION else FulltextL1DraftResponse
+    return model.model_validate(response)
+
+
+def validate_live_draft_request(request_body, *, expected_prompt):
+    """Actual provider body preflight; run before budget reservation.
+
+    Routed prompts may append bounded retrieval guidance; the complete canonical
+    schema must remain present and the exact compiled prompt is bound by caller.
+    """
+    schema = json.dumps(live_draft_response_schema(), ensure_ascii=False, separators=(",", ":"))
+    if not isinstance(expected_prompt, str) or "OUTPUT_JSON_SCHEMA:\n" + schema not in expected_prompt:
+        raise ValueError("V3_live_output_contract_missing_or_drifted")
+    messages = request_body.get("messages")
+    if messages != [{"role": "system", "content": expected_prompt}] or request_body.get("response_format") != {"type": "json_object"}:
+        raise ValueError("V3_actual_request_contract_mismatch")
+    return {"draft_schema_version": LIVE_DRAFT_SCHEMA_VERSION, "schema_sha256": live_schema_hash(),
+            "prompt_sha256": _hash(expected_prompt), "request_sha256": _hash(request_body)}
 
 
 def hydrate_provider_draft(response: Any, *, run_id: str, paper: dict[str, Any], block: dict[str, Any],
@@ -1297,3 +1463,32 @@ def _write_oversized_recovery_plan(run: Path, records: list[dict[str, Any]], bud
         lines.append("")
     (artifacts / "oversized_block_recovery_plan.md").write_text("\n".join(lines), encoding="utf-8")
     return result
+
+
+def reparse_retained_draft_v4(response):
+    """Explicit, auditable local reparse; never relabel the historical response.
+
+    Only the version discriminator is changed in a separate derived copy. Every
+    provider field is retained and all V4 structure/anchor checks still apply.
+    The caller must hydrate against the original source before considering facts.
+    """
+    raw = json.loads(response) if isinstance(response, str) else deepcopy(response)
+    if not isinstance(raw, dict) or raw.get("schema_version") != DRAFT_SCHEMA_VERSION:
+        raise ValueError("V3_retained_reparse_requires_exact_legacy_draft_version")
+    original_hash = _hash(raw)
+    derived = deepcopy(raw)
+    derived["schema_version"] = LIVE_DRAFT_SCHEMA_VERSION
+    parsed = FulltextL1DraftResponseV4.model_validate(derived)
+    return parsed, {"version": "retained_draft_reparse_v4", "raw_response_sha256": original_hash,
+                    "original_schema_version": DRAFT_SCHEMA_VERSION,
+                    "derived_schema_version": LIVE_DRAFT_SCHEMA_VERSION,
+                    "derived_response_sha256": _hash(parsed.model_dump(mode="json")),
+                    "source_validation_required": True, "scientific_authorization": False}
+
+
+def parse_live_draft_response(response):
+    """A V4 request cannot silently accept a provider claiming an older version."""
+    value, _ = split_transport_metadata(response)
+    if isinstance(value, str):
+        value = json.loads(value)
+    return FulltextL1DraftResponseV4.model_validate(value)

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 DRAFT_SCHEMA_VERSION = "fulltext_l1_experimental_observation_draft_schema_v3_anchor_id_authoritative"
@@ -174,3 +174,70 @@ __all__ = [
     "ExperimentalObservationDraft", "FulltextL1DraftResponse",
     "fulltext_l1_draft_prompt_examples",
 ]
+
+
+LIVE_DRAFT_SCHEMA_VERSION = "fulltext_l1_experimental_observation_draft_schema_v4_relation_evidence"
+
+
+class RelationEvidenceDraft(EvidenceAnchorReferenceDraft):
+    """Evidence for an unapproved relation candidate, never causal authority."""
+    span_type: Literal["setup", "methods", "intervention", "comparison", "measurement",
+                       "observation", "interpretation", "other", "relation", "candidate_relation"]
+
+
+class CandidateRelationDraftV4(CandidateRelationDraft):
+    evidence: RelationEvidenceDraft | None = None
+    evidence_references: list[RelationEvidenceDraft] | None = None
+    evidence_anchor_ids: list[str] | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def unambiguous_evidence_shape(self):
+        if sum(value is not None for value in
+               (self.evidence, self.evidence_references, self.evidence_anchor_ids)) > 1:
+            raise ValueError("relation_evidence_representations_ambiguous")
+        if self.evidence_references == []:
+            raise ValueError("relation_evidence_references_empty")
+        return self
+
+    def anchor_references(self):
+        if self.evidence is not None:
+            return [self.evidence]
+        if self.evidence_references is not None:
+            return self.evidence_references
+        if self.evidence_anchor_ids is not None:
+            return [RelationEvidenceDraft(evidence_anchor_ids=self.evidence_anchor_ids,
+                                           span_type="relation")]
+        return []
+
+
+class ExperimentalObservationDraftV4(ExperimentalObservationDraft):
+    candidate_relation: CandidateRelationDraftV4
+
+
+class FulltextL1DraftResponseV4(FulltextL1DraftResponse):
+    schema_version: Literal[LIVE_DRAFT_SCHEMA_VERSION]
+    experimental_observations: list[ExperimentalObservationDraftV4]
+
+
+def live_draft_prompt_examples():
+    empty, nonempty = fulltext_l1_draft_prompt_examples()
+    for value in (empty, nonempty):
+        value["schema_version"] = LIVE_DRAFT_SCHEMA_VERSION
+    nonempty["experimental_observations"][0]["candidate_relation"]["evidence"] = {
+        "evidence_anchor_ids": ["example_block:S0001"], "span_type": "relation",
+        "model_selected_excerpt_raw": None,
+    }
+    return (FulltextL1DraftResponseV4.model_validate(empty).model_dump(mode="json"),
+            FulltextL1DraftResponseV4.model_validate(nonempty).model_dump(mode="json"))
+
+
+def live_draft_response_schema():
+    """Same contract powers the prompt and parser; omit only schema annotations."""
+    def compact(value):
+        if isinstance(value, dict):
+            return {key: compact(item) for key, item in value.items()
+                    if key not in {"title", "description"}}
+        if isinstance(value, list):
+            return [compact(item) for item in value]
+        return value
+    return compact(FulltextL1DraftResponseV4.model_json_schema())

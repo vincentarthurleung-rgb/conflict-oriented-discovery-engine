@@ -4,7 +4,10 @@ from __future__ import annotations
 from typing import Any
 
 
-def explicit_factor_candidates(source: dict[str, Any]) -> list[dict[str, Any]]:
+def explicit_factor_candidates(source: dict[str, Any], *, bind_declared_arm_evidence: bool = False,
+                               comparison_arm_role: str = 'comparator') -> list[dict[str, Any]]:
+    if comparison_arm_role not in ('comparator', 'experimental_group'):
+        raise ValueError('unsupported_comparison_arm_projection_role')
     rows: list[dict[str, Any]] = []
     for index, item in enumerate(source.get("experimental_factors") or []):
         if isinstance(item, dict):
@@ -14,15 +17,29 @@ def explicit_factor_candidates(source: dict[str, Any]) -> list[dict[str, Any]]:
             rows.append({**item, "_source": "interventions", "_order": index})
     experiment = source.get("experiment") if isinstance(source.get("experiment"), dict) else {}
     for key, role in (
-        ("control_arm_raw", "control"), ("comparison_arm_raw", "comparator"),
+        ("control_arm_raw", "control"), ("comparison_arm_raw", comparison_arm_role),
         ("cohort_raw", "cohort"),
     ):
         value = experiment.get(key)
         if value:
+            # The V3 experiment has no per-arm evidence array. Recover only an
+            # exact arm name in this observation's already declared evidence;
+            # never search other records or the surrounding full text. This is
+            # a candidate citation, not a factor/result relation or permission.
+            refs = []
+            if bind_declared_arm_evidence:
+                declared = set(source.get('evidence_span_ids') or [])
+                for component in [source.get('measurement') or {}, source.get('observation') or {},
+                                  *(source.get('interventions') or [])]:
+                    declared.update(component.get('evidence_span_ids') or [])
+                refs = sorted(span['evidence_span_id'] for span in
+                    (source.get('provenance') or {}).get('evidence_spans', [])
+                    if span['evidence_span_id'] in declared
+                    and isinstance(value, str) and value and value in span['text'])
             rows.append({
                 "local_factor_id": f"{role}_{len(rows)}",
                 "role": role, "raw_text": str(value), "extracted_value": value,
-                "evidence_span_ids": [], "_source": f"experiment.{key}", "_order": len(rows),
+                "evidence_span_ids": refs, "_source": f"experiment.{key}", "_order": len(rows),
             })
     return rows
 

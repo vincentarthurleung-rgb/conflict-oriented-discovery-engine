@@ -14,6 +14,7 @@ from code_engine.orchestration.pilot_attempt_evidence import AttemptEvidence, re
 from code_engine.orchestration.pilot_backend import ExistingStagesBackend, PilotProviderTransport
 from code_engine.orchestration.pilot_budget import ModelBudget
 from tests.pilot_offline_support import fixture_budget
+from tests.test_pilot_unlimited_integration import seen
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -60,7 +61,7 @@ def pipeline(tmp_path):
             raise AssertionError("PREFLIGHT_MUST_NOT_DISPATCH")
     transport = Transport()
     backend = ExistingStagesBackend(repository=ROOT, catalog=SimpleNamespace(fingerprint="offline-real-source-window"),
-                                    transport=transport, pricing={"quality_v2": pricing}, live_quality_contract=True)
+                                    transport=transport, pricing={"builder_v4": pricing,"quality_v2": pricing}, live_quality_contract=True)
     builder = backend.builder_request(bundle)
     quality = backend.quality_request(bundle, builder, original)
     budget = ModelBudget(tmp_path / "budget.sqlite", config, offline=True)
@@ -143,3 +144,147 @@ def test_actual_transport_http_400_persists_authenticated_bytes_before_raise(tmp
     assert b"fixture-secret-not-a-real-key" not in disk
     assert b"exposed-token" not in disk and b"secret-value" not in disk
     assert not saved["scientific_authorization"] and not saved["settlement_authorization"]
+
+
+def _current_builder_response(bundle, *, all_filtered=False):
+    raw = json.loads((ROOT / 'runs/20261012_code_first_pilot_bound_builder_v4_development_execution/provider_response.json').read_text())
+    parsed = json.loads(raw['choices'][0]['message']['content'])
+    candidate = copy.deepcopy(parsed['candidates'][0])
+    if all_filtered:
+        # Real unchanged lexical gate rejects eight consecutive source tokens.
+        candidate['neutral_proposition'] = bundle['document']['body_text']
+    parsed['candidates'] = [candidate]
+    raw['choices'][0]['message']['content'] = json.dumps(parsed)
+    return raw
+
+
+def test_zero_post_filter_candidates_are_typed_no_request_and_keep_rejection_evidence(pipeline):
+    from code_engine.orchestration.pilot_replay import QualityNoReviewableCandidates
+    backend, _, builder, bundle, budget, transport = pipeline
+    raw = _current_builder_response(bundle, all_filtered=True)
+    parsed = json.loads(raw['choices'][0]['message']['content'])
+    second = copy.deepcopy(parsed['candidates'][0]);second['action'] += ' second source claim'
+    parsed['candidates'].append(second)
+    raw['choices'][0]['message']['content'] = json.dumps(parsed)
+    before = copy.deepcopy(raw)
+    result = backend.quality_request(bundle, builder, raw)
+    assert isinstance(result, QualityNoReviewableCandidates)
+    assert not hasattr(result, 'request')
+    audit = result.audit
+    assert audit['raw_candidate_count'] == audit['unique_candidate_count'] == 2
+    assert audit['reviewable_candidate_count'] == audit['quality_accepted_claims'] == 0
+    assert len(audit['source_quote_localizations']) == len(audit['rejected_candidates']) == 2
+    assert {r['reason'] for r in audit['rejected_candidates']} == {'LEXICAL_LEAKAGE_FAILED'}
+    assert audit['builder_request_sha256'] == builder['request_sha256']
+    assert audit['builder_response_sha256'] == content_hash(raw)
+    assert audit['construction_document_sha256'] == content_hash(bundle['document'])
+    assert not audit['quality_request_created'] and not audit['quality_review_performed']
+    assert not audit['scientific_authorization']
+    assert raw == before
+    assert not budget.snapshot()['requests'] and transport.calls == 0
+
+
+def test_legacy_frozen_replay_retains_strict_empty_payload_cardinality(pipeline):
+    from code_engine.orchestration.pilot_replay import FrozenReplayBackend
+    backend, _, builder, bundle, budget, transport = pipeline
+    raw = _current_builder_response(bundle, all_filtered=True)
+    with pytest.raises(ValueError, match='QUALITY_GROUP_CARDINALITY'):
+        FrozenReplayBackend.quality_request(backend, bundle, builder, raw)
+    assert not budget.snapshot()['requests'] and transport.calls == 0
+
+
+@pytest.mark.parametrize('failure', ['length','content_filter','multiple_choices','model_mismatch'])
+def test_incomplete_or_wrong_provider_response_cannot_become_completed_disposition(pipeline, failure):
+    backend, _, builder, bundle, budget, transport = pipeline
+    raw = _current_builder_response(bundle, all_filtered=True)
+    if failure == 'multiple_choices':raw['choices'].append(copy.deepcopy(raw['choices'][0]))
+    elif failure == 'model_mismatch':raw['model'] = 'wrong-model'
+    else:raw['choices'][0]['finish_reason'] = failure
+    with pytest.raises(ValueError, match='INCOMPLETE_BUILDER_PROVIDER_RESPONSE|BUILDER_PROVIDER_MODEL_MISMATCH'):
+        backend.quality_request(bundle,builder,raw)
+    assert not budget.snapshot()['requests'] and transport.calls == 0
+
+
+@pytest.mark.parametrize('malformed', ['candidate_type','missing_evidence','bad_source_token','unlocalizable_quote','builder_binding'])
+def test_malformed_nonempty_builder_never_becomes_no_reviewable_disposition(pipeline, malformed):
+    backend, _, builder, bundle, budget, transport = pipeline
+    raw = _current_builder_response(bundle)
+    parsed = json.loads(raw['choices'][0]['message']['content'])
+    builder = copy.deepcopy(builder)
+    if malformed == 'candidate_type':parsed['candidates'] = ['invalid candidate']
+    elif malformed == 'missing_evidence':del parsed['candidates'][0]['construction_evidence_span']
+    elif malformed == 'bad_source_token':parsed['source_record_token'] = 'wrong_source_identity'
+    elif malformed == 'unlocalizable_quote':parsed['candidates'][0]['construction_evidence_span']['exact_text'] = 'absent original evidence text'
+    else:builder['request_sha256'] = '0'*64
+    raw['choices'][0]['message']['content'] = json.dumps(parsed)
+    with pytest.raises((ValueError, KeyError)):
+        backend.quality_request(bundle, builder, raw)
+    assert not budget.snapshot()['requests'] and transport.calls == 0
+
+
+def test_mixed_candidates_keep_actual_rendered_request_for_only_survivors(pipeline):
+    backend, _, builder, bundle, budget, transport = pipeline
+    raw = _current_builder_response(bundle)
+    parsed = json.loads(raw['choices'][0]['message']['content'])
+    rejected = copy.deepcopy(parsed['candidates'][0])
+    rejected['neutral_proposition'] = bundle['document']['body_text']
+    parsed['candidates'].append(rejected)
+    raw['choices'][0]['message']['content'] = json.dumps(parsed)
+    quality = backend.quality_request(bundle, builder, raw)
+    assert len(quality['quality_payload']['candidate_packets']) == 1
+    body = backend.prepare_model_request('quality_v2', quality['request'], provider='deepseek',
+                                         model='deepseek-flash', max_output_tokens=32768)
+    assert 'json' in json.dumps(body).lower()
+    assert budget.snapshot()['requests'] == [] and transport.calls == 0
+
+
+def test_real_executor_records_filtered_disposition_without_quality_or_v3_dispatch(tmp_path, seen):
+    from code_engine.orchestration.pilot_case import PilotCaseExecutor
+    from code_engine.orchestration.pilot_replay import FrozenReplayBackend
+    from tests.pilot_offline_support import replay_manifest, request
+    manifest = replay_manifest()
+    for source in manifest['sources']:
+        source['stub_candidate']['neutral_proposition'] = source['stub_candidate']['construction_evidence_span']['exact_text']
+    class RecoveryFixture(FrozenReplayBackend):
+        def quality_request(self, b, bm, br):
+            return super().quality_request(b, bm, br, allow_empty=True)
+    cfg = fixture_budget()
+    backend = RecoveryFixture(manifest, cfg['models']['fixture'])
+    budget = ModelBudget(tmp_path/'budget.sqlite',cfg,offline=True)
+    executor = PilotCaseExecutor(tmp_path/'cases', seen,budget,backend)
+    package = executor.run(request('FILTERED'))
+    assert package['terminal_state'] == 'INSUFFICIENT_EVIDENCE', package['reason']
+    assert {stage for stage, key in backend.calls} == {'builder_v4'}
+    assert len(backend.calls) == 2
+    audits = [a for a in package['artifacts'] if a['role'].endswith('_quality_not_applicable.json')]
+    assert len(audits) == 2
+    assert all(not json.loads(a['utf8'])['scientific_authorization'] for a in audits)
+    assert package['run_manifest']['stage_contract_version'] == 'case_stages_v5'
+    before = list(backend.calls)
+    assert executor.run(request('FILTERED')) == package
+    assert backend.calls == before
+
+
+@pytest.mark.parametrize('finish_reason', ['stop','length','content_filter'])
+def test_live_executor_checks_complete_provider_envelope_before_empty_raw_shortcut(tmp_path, seen, finish_reason):
+    from code_engine.orchestration.pilot_case import PilotCaseExecutor
+    from code_engine.orchestration.pilot_replay import FrozenReplayBackend
+    from tests.pilot_offline_support import replay_manifest, request
+    class EmptyRawFixture(FrozenReplayBackend):
+        live_quality_contract = True
+        def complete(self,stage,key,payload,**kwargs):
+            output,usage = super().complete(stage,key,payload,**kwargs)
+            if stage == 'builder_v4':
+                parsed=json.loads(output['choices'][0]['message']['content'])
+                parsed['candidates']=[]
+                output['choices'][0].update(finish_reason=finish_reason,message={'content':json.dumps(parsed)})
+            return output,usage
+    cfg=fixture_budget();backend=EmptyRawFixture(replay_manifest(),cfg['models']['fixture'])
+    budget=ModelBudget(tmp_path/'budget.sqlite',cfg,offline=True)
+    package=PilotCaseExecutor(tmp_path/'cases',seen,budget,backend).run(request('EMPTY_RAW',count=1))
+    assert {stage for stage,key in backend.calls} == {'builder_v4'}
+    if finish_reason == 'stop':assert package['terminal_state']=='INSUFFICIENT_EVIDENCE',package['reason']
+    else:
+        assert package['terminal_state']=='INTEGRITY_FAILED',package['reason']
+        assert 'INCOMPLETE_BUILDER_PROVIDER_RESPONSE' in package['reason']
+    assert not any(a['role'].endswith('_quality_not_applicable.json') for a in package['artifacts'])

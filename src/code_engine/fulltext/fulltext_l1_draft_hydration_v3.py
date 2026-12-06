@@ -25,6 +25,7 @@ from code_engine.schemas.fulltext_observation_draft import (
 
 
 HYDRATOR_VERSION = "fulltext_l1_draft_hydrator_v3_formal_v3_authoritative_anchors"
+LIVE_HYDRATOR_VERSION = "fulltext_l1_draft_hydrator_v4_relation_evidence_retained"
 COMPLETENESS_POLICY_VERSION = "fulltext_l1_formal_block_completeness_v2"
 OBSERVATION_ID_VERSION = "fulltext_l1_draft_observation_id_sha256_v2_anchor_stable"
 ANCHOR_BINDING_AUDIT_VERSION = "anchor_binding_audit_v2_global_observation_paths"
@@ -68,7 +69,7 @@ def _hash(value: Any) -> str:
 
 
 def _span_from_anchor(anchor: EvidenceAnchor, span_type: str) -> FormalEvidenceSpanV3:
-    formal_type = "setup" if span_type == "methods" else span_type
+    formal_type = "setup" if span_type == "methods" else "other" if span_type in ("relation", "candidate_relation") else span_type
     return FormalEvidenceSpanV3(
         evidence_span_id=f"span_{_hash({'anchor': anchor.anchor_id, 'type': formal_type})[:20]}",
         anchor_id=anchor.anchor_id, anchor_version=EVIDENCE_ANCHOR_VERSION,
@@ -106,6 +107,9 @@ def iter_draft_evidence_references(draft: FulltextL1DraftResponse | Experimental
             yield f"experimental_observations.{oi}.measurement.evidence", observation.measurement.evidence
         if observation.interpretation_evidence:
             yield f"experimental_observations.{oi}.interpretation_evidence", observation.interpretation_evidence
+        if hasattr(observation.candidate_relation, "anchor_references"):
+            for ri, evidence in enumerate(observation.candidate_relation.anchor_references()):
+                yield f"experimental_observations.{oi}.candidate_relation.evidence.{ri}", evidence
         for ii, intervention in enumerate(observation.interventions):
             if intervention.evidence:
                 yield f"experimental_observations.{oi}.interventions.{ii}.evidence", intervention.evidence
@@ -195,7 +199,9 @@ def hydrate_draft_observation_v3(draft: ExperimentalObservationDraft, context: T
     if not anchor_audit["valid"]:
         first = anchor_audit["errors"][0]
         raise DraftHydrationV3Error("evidence_unresolved", str(first["reason"]))
-    evidence_items = [*draft.evidence_references, draft.observation.evidence,
+    relation_references = (draft.candidate_relation.anchor_references()
+                           if hasattr(draft.candidate_relation, "anchor_references") else [])
+    evidence_items = [*relation_references, *draft.evidence_references, draft.observation.evidence,
                       draft.measurement.evidence, draft.interpretation_evidence,
                       *(x.evidence for x in draft.interventions)]
     spans: list[FormalEvidenceSpanV3] = []; evidence_modes: list[str] = []
@@ -324,7 +330,7 @@ def hydrate_draft_observation_v3(draft: ExperimentalObservationDraft, context: T
     )
     audit = {
         "status": "formal_valid", "observation_id": observation_id,
-        "hydrator_version": HYDRATOR_VERSION, "registry_version": REGISTRY_VERSION,
+        "hydrator_version": LIVE_HYDRATOR_VERSION if hasattr(draft.candidate_relation, "anchor_references") else HYDRATOR_VERSION, "registry_version": REGISTRY_VERSION,
         "evidence_anchor_version": EVIDENCE_ANCHOR_VERSION,
         "eligibility_policy_version": ELIGIBILITY_POLICY_VERSION,
         "block_id": context.block_id, "observation_index": observation_index,
@@ -335,6 +341,10 @@ def hydrate_draft_observation_v3(draft: ExperimentalObservationDraft, context: T
         "formal_status": "resolved" if not review_reasons and direction.status == "resolved" else "reviewable",
         "eligibility": eligibility.model_dump(mode="json"),
         "anchor_binding_audit": anchor_audit,
+        "candidate_relation_material": draft.candidate_relation.model_dump(mode="json"),
+        "candidate_relation_evidence_span_ids": sorted({sid for reference in relation_references
+                                                        for sid in purpose_ids.get(id(reference), [])}),
+        "candidate_relation_authorization": False,
     }
     return formal.model_dump(mode="json"), audit
 

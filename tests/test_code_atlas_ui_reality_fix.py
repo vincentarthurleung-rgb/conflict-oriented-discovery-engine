@@ -13,6 +13,8 @@ are actually fixed:
   9. Validator terms excluded from graph nodes
 """
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -634,10 +636,14 @@ class FrontendLoadingRegressionTests(unittest.TestCase):
         self.assertGreater(len(resp.get_data()), 500)
         resp.close()
 
-    def test_app_js_has_balanced_braces(self):
-        js = _read_static("app.js")
-        self.assertEqual(js.count("{"), js.count("}"), "Unmatched braces in app.js")
-        self.assertEqual(js.count("("), js.count(")"), "Unmatched parentheses in app.js")
+    def test_app_js_has_valid_syntax(self):
+        # Parentheses inside strings/regex/comments are not syntax tokens.
+        # Parse the actual served script instead of counting raw characters.
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "Node.js is required for the frontend syntax check")
+        checked = subprocess.run([node, "--check"], input=_read_static("app.js"),
+                                 text=True, capture_output=True, timeout=15)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_no_auth_api_summary_returns_200(self):
         app = create_app(

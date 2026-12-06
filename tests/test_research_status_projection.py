@@ -202,3 +202,111 @@ def test_run_binding_drift_blocks(run):
     assert value['effective_status']=='UNVERIFIED'
     assert not value['request_binding_valid']
     assert value['readiness']['resume']=='BLOCKED'
+
+
+@pytest.fixture
+def partial_job(run):
+    from tests.test_system_a_machine_pipeline import synthetic_record
+    from code_engine.research.record_store import export_records
+    from code_engine.orchestration.pilot_delivery import expected_case_stages
+    work=run.case/'exhaustive'/'WORK'; work.mkdir(parents=True)
+    record=synthetic_record(run.case/'source',0,'decreased')
+    record['source']['binding']['verified_identity']=record['source']['identity']
+    record['prompt']=run.case/'source'/'prompt.txt';record['prompt'].write_text('Fixture prompt')
+    source=record['source'];key=digest(source)
+    dest=work/'papers'/key/'science'/'CASE';dest.mkdir(parents=True)
+    pin=export_records([record],dest)
+    previous='frozen-input';stages=[]
+    for name in expected_case_stages('case_stages_v9_recovery'):
+        stage={'case_id':'CASE','stage':name,'status':'executed','reason':'Fixture transport output',
+               'previous_sha256':previous,'output_sha256':None}
+        stage['stage_sha256']=digest(stage);previous=stage['stage_sha256'];stages.append(stage)
+    manifest={'case_id':'CASE','sources':[{'identity':source['identity'],'source_sha256':source['binding']['source_sha256']}],
+              'input_sha256':'frozen-input','stage_contract_version':'case_stages_v9_recovery',
+              'stages':stages,'stage_chain_tip':previous,'retained_record_manifest':pin,
+              'terminal_state':'PARTIAL_RESOURCE_STOP',
+              'machine_admission_summary':{'observations':[{'status':'AUTHORIZED_MACHINE_CORE_AND_CONTEXT_REVIEWED'}]}}
+    mp=dest/'final_manifest.json';atomic(mp,manifest)
+    with sqlite3.connect(work/'queue.sqlite') as db:
+        db.execute('CREATE TABLE work(kind TEXT,identity TEXT,payload TEXT,state TEXT,result TEXT)')
+        db.execute('INSERT INTO work VALUES(?,?,?,?,?)',('paper',key,json.dumps(source),'LEASED',None))
+    atomic(run.path/'exhaustive_progress.json',{'work_directory':str(work)})
+    return SimpleNamespace(work=work,manifest=manifest,path=mp,record=record)
+
+
+def test_partial_records_survive_missing_package_and_null_aggregate_without_authority(run,partial_job):
+    seal(run)
+    report=json.loads((run.path/'report.json').read_text());report['exhaustive']=None
+    atomic(run.path/'report.json',report)
+    atomic(run.path/'sealed.json',{'report_sha256':file_hash(run.path/'report.json'),'state_sha256':file_hash(run.path/'state.json')})
+    before=snapshot(run.case);value=project_status(run.case,run.path)
+    partial=value['scientific']['partial_progress']
+    assert partial['status']=='PARTIAL_DIAGNOSTIC_ARTIFACTS'
+    assert partial['retained_experimental_records']==1
+    assert partial['artifacts'][0]['recorded_review_statuses_not_authority']=={'AUTHORIZED_MACHINE_CORE_AND_CONTEXT_REVIEWED':1}
+    assert partial['formal_admitted_records'] is partial['L4_decisions'] is None
+    assert not partial['scientific_authorization']
+    assert not partial['paper_completion_inferred']
+    assert value['scientific']['count_states']['formal_admitted_records']=='UNKNOWN_NOT_ZERO'
+    assert value['queue']['lease_observation']['status']=='STALE_OR_ABANDONED'
+    assert value['queue']['lease_observation']['recorded_leases']=={'paper':1}
+    assert snapshot(run.case)==before
+
+
+@pytest.mark.parametrize('mutation',['source','record','stage','version','case','record_source'])
+def test_partial_progress_drift_never_counts_or_authorizes(run,partial_job,mutation):
+    job=partial_job
+    if mutation=='source':
+        Path(job.record['source']['article_path']).write_text('{}')
+    elif mutation=='record':
+        job.record['core'].write_text('{}')
+    elif mutation=='stage':
+        job.manifest['stages'][0]['status']='blocked';atomic(job.path,job.manifest)
+    elif mutation=='version':
+        job.manifest['stage_contract_version']='case_stages_v999';atomic(job.path,job.manifest)
+    elif mutation=='case':
+        job.manifest['case_id']='OTHER';atomic(job.path,job.manifest)
+    else:
+        pin=job.manifest['retained_record_manifest'];path=Path(pin['path']);rows=json.loads(path.read_text())
+        rows['records'][0]['source']['identity']['pmcid']='PMC_DIFFERENT'
+        atomic(path,rows);pin['sha256']=file_hash(path);atomic(job.path,job.manifest)
+    before=snapshot(run.case);value=project_status(run.case,run.path)
+    partial=value['scientific']['partial_progress']
+    assert partial['status']=='PARTIAL_WITH_UNVERIFIED_ARTIFACTS'
+    assert partial['retained_experimental_records']==0
+    assert partial['formal_admitted_records'] is None
+    assert not partial['scientific_authorization']
+    assert snapshot(run.case)==before
+
+
+def test_new_failure_report_includes_partial_progress_without_aggregate_or_writes(run,partial_job):
+    from code_engine.research.runner import ResearchRunner
+    request={**run.request,'query':'Fixture task','controls':{**run.request['controls'],'coverage_mode':'exhaustive'}}
+    atomic(run.path/'request.json',request)
+    state=json.loads((run.path/'state.json').read_text());state.update(status='BLOCKED',request_sha256=digest(request))
+    atomic(run.path/'state.json',state)
+    runner=object.__new__(ResearchRunner)
+    runner.store=SimpleNamespace(resolve=lambda name:run.path,case=run.case)
+    before=snapshot(run.case)
+    report=runner.build_report(run.path)
+    assert report['exhaustive'] is None
+    assert report['partial_progress']['retained_experimental_records']==1
+    assert report['partial_progress']['formal_admitted_records'] is None
+    assert not report['scientific_authorization']
+    assert snapshot(run.case)==before
+
+
+def test_active_owner_remains_running_after_partial_acquisition_substage(run):
+    with lock(run.case/'.execution.lock'):
+        with execution_owner(run.case,run.path):
+            state=json.loads((run.path/'state.json').read_text())
+            state['status']='PARTIAL_WITH_BLOCKERS'
+            state['stages']['exhaustive_acquisition']={'status':'PARTIAL_WITH_BLOCKERS','reason':'some_sources_unavailable'}
+            atomic(run.path/'state.json',state)
+            before=snapshot(run.case)
+            value=project_status(run.case,run.path)
+            assert value['recorded_status']=='PARTIAL_WITH_BLOCKERS'
+            assert value['effective_status']=='RUNNING'
+            assert value['activity']['state']=='active'
+            assert value['stages']['exhaustive_acquisition']['effective_status']=='PARTIAL_WITH_BLOCKERS'
+            assert snapshot(run.case)==before

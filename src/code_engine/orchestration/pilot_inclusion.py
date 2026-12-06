@@ -111,7 +111,8 @@ class InclusionLedger:
     if a['source_content_sha256']!=expected:raise ValueError('assessment_source_revision_mismatch')
     if str(article['pmid'])!=str(identity.get('pmid')) or article['pmcid']!=identity.get('pmcid'):raise ValueError('assessment_source_identity_mismatch')
     if a.get('scientific_authorization') is not False or not a.get('producer') or not a.get('reason'):raise ValueError('assessment_producer_or_authority_invalid')
-    evidence={}
+    evidence={};parent_evidence_ids=set()
+    segmented_contract=a.get('producer')=='source_applicability_candidate_v3'
     for span in a['evidence_spans']:
      if span.get('source_xml_pin'):
       from code_engine.orchestration.pilot_linkage import _xml_node
@@ -122,15 +123,16 @@ class InclusionLedger:
      else:text=article['sections'][span['section_index']]['text']
      start,end=span['char_start'],span['char_end']
      if not (0<=start<end<=len(text) and text[start:end]==span['text'] and hashlib.sha256(span['text'].encode()).hexdigest()==span['text_hash']):raise ValueError('inclusion_evidence_coordinate_or_hash_mismatch')
-     if span['evidence_span_id'] in evidence and span!=evidence[span['evidence_span_id']]:raise ValueError('inclusion_evidence_identity_collision')
-     evidence[span['evidence_span_id']]=span
+     evidence_id=span.get('evidence_segment_id',span['evidence_span_id']) if segmented_contract else span['evidence_span_id']
+     if evidence_id in evidence and span!=evidence[evidence_id]:raise ValueError('inclusion_evidence_identity_collision')
+     evidence[evidence_id]=span;parent_evidence_ids.add(span['evidence_span_id'])
     dims=a['dimension_assessments'];seen=set()
     for d in dims:
      k=d['dimension']
      if k not in self.criteria or k in seen:raise ValueError('unsupported_or_duplicate_inclusion_dimension')
      seen.add(k)
      if d['question_value']!=self.criteria[k] or d['assessment'] not in ('SUPPORTED','MISMATCH','UNKNOWN'):raise ValueError('inclusion_dimension_question_binding_mismatch')
-     if d['assessment']!='UNKNOWN' and (not d.get('source_value') or not d.get('evidence_refs') or not set(d['evidence_refs'])<=evidence.keys()):raise ValueError('inclusion_dimension_exact_evidence_required')
+     if d['assessment']!='UNKNOWN' and (not d.get('source_value') or not d.get('evidence_refs') or not set(d['evidence_refs'])<=parent_evidence_ids):raise ValueError('inclusion_dimension_exact_evidence_required')
     states={d['dimension']:d['assessment'] for d in dims}
     decision='EXCLUDED' if 'MISMATCH' in states.values() else 'INCLUDED' if self.criteria and not self.unsupported_scope_fields and not self.request.get('unresolved_scientific_scope') and all(states.get(k)=='SUPPORTED' for k in self.criteria) else 'UNCERTAIN'
     base.update(decision=decision,assessment_state='ASSESSED',reason=a['reason'],dimension_assessments=deepcopy(dims),evidence_spans=list(evidence.values()),source_assessment_origin=a['producer'],uncertainty=a.get('uncertainty',[])+['Source applicability assessment is not independent scientific validation'],confidence=a.get('confidence'),context_semantics=a.get('context_semantics',{}),source_fields=a.get('source_fields',{}),observation_sha256=a.get('observation_sha256'),core_sha256=a.get('core_sha256'),transformation_version=a.get('transformation_version'))

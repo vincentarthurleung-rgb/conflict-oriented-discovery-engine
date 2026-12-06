@@ -135,6 +135,108 @@ def test_new_unknown_request_remains_blocking_after_explicit_single_isolation(tm
     assert len(registry.validated()) == 1
 
 
+def projected_unknown(tmp_path):
+    """A real verified JATS projection over a separately pinned download."""
+    from code_engine.fulltext.source_windows import jats_source_view
+    from code_engine.research.blind_source_projection import OWN_IDENTITY_VERSION, mask_own_identity_text
+    case, budget = environment(tmp_path)
+    rid, args = unknown(case, budget)
+    package = json.loads(args['source_package'].read_text())
+    identity = package['sources'][0]['identity']
+    xml = case / 'sources/source.xml'
+    xml.write_text('<article><body><sec><title>Results</title><p>Cells treated in '
+                   + identity['pmcid'] + ' showed decreased viability.</p></sec></body></article>')
+    downloaded_path = case / 'sources' / (identity['pmcid'] + '.json')
+    downloaded = jats_source_view(xml, identity)
+    atomic(downloaded_path, downloaded)
+    handoff = case / 'sources/handoff.json'
+    atomic(handoff, {'identity': identity})
+    with __import__('sqlite3').connect(case / 'downloads.sqlite') as db:
+        artifact = {'status': 'available', 'article_path': str(downloaded_path),
+                    'source_sha256': file_hash(downloaded_path),
+                    'handoff': {'path': str(handoff), 'sha256': file_hash(handoff)}}
+        db.execute('UPDATE slots SET artifact=?', (json.dumps(artifact),))
+    root = case / 'source_views/projection'
+    original_path = root / 'original_source_view.json'
+    atomic(original_path, downloaded)
+    projected = copy.deepcopy(downloaded)
+    regions = []
+    import hashlib
+    sha = lambda text: hashlib.sha256(text.encode()).hexdigest()
+    for before, after in zip(downloaded['sections'], projected['sections']):
+        after['text'], masks = mask_own_identity_text(before['text'], identity)
+        after['section_title'], _ = mask_own_identity_text(before.get('section_title', ''), identity)
+        after['text_sha256'] = sha(after['text'])
+        regions.append({'region_id': before['source_region_id'], 'source_xpath': before['source_xpath'],
+                        'characters': len(before['text']), 'original_sha256': sha(before['text']),
+                        'projected_sha256': sha(after['text']), 'redactions': masks,
+                        'coordinate_map': 'identity_unicode_character_offsets'})
+    map_path = root / 'identity_character_map.json'
+    atomic(map_path, {'schema_version': OWN_IDENTITY_VERSION, 'verified_identity': identity,
+                     'original_source': {'path': str(original_path), 'sha256': file_hash(original_path)},
+                     'original_normalized_jats': {'sha256': file_hash(xml)},
+                     'handoff_sha256': file_hash(handoff), 'regions': regions})
+    projected.update(source_format='blinded_complete_jats_region_view_v2',
+                     blinding_projection_version=OWN_IDENTITY_VERSION,
+                     blinding_character_map={'path': str(map_path), 'sha256': file_hash(map_path)},
+                     article_path=str(root / 'article_text.json'))
+    atomic(root / 'article_text.json', projected)
+    package['sources'][0]['source_sha256'] = file_hash(root / 'article_text.json')
+    package.pop('package_sha256')
+    package['package_sha256'] = digest(package)
+    atomic(args['source_package'], package)
+    return case, budget, rid, args, root, downloaded_path, handoff
+
+
+def test_isolation_accepts_exact_verified_projection_without_changing_originals(tmp_path):
+    case, budget, rid, args, root, downloaded, handoff = projected_unknown(tmp_path)
+    before = ledger_rows(budget)
+    pins = {p: p.read_bytes() for p in [*root.iterdir(), downloaded, handoff, args['pending_path']]}
+    receipt = IsolationRegistry(case, budget).issue(rid, **args)
+    assert receipt['source_identity']['pmcid'] == 'PMC7144025'
+    assert budget.snapshot()['blocking_unknown_nusd'] == 0
+    assert budget.snapshot()['isolated_unknown_nusd'] == 78643200
+    assert ledger_rows(budget) == before
+    assert all(p.read_bytes() == raw for p, raw in pins.items())
+    with pytest.raises(QuarantinedWork):
+        budget.isolation.assert_source_allowed(receipt['source_identity'])
+
+
+@pytest.mark.parametrize('fault', ['download', 'xml', 'map', 'handoff', 'unrelated_xml', 'projected_text'])
+def test_projection_quarantine_rejects_broken_source_chain(tmp_path, fault):
+    case, budget, rid, args, root, downloaded, handoff = projected_unknown(tmp_path)
+    if fault in ('download', 'map', 'handoff', 'xml'):
+        path = {'download': downloaded, 'map': root / 'identity_character_map.json',
+                'handoff': handoff, 'xml': case / 'sources/source.xml'}[fault]
+        path.write_text(path.read_text() + ' ')
+    elif fault == 'unrelated_xml':
+        # Even identical XML copied to a different origin is not the pinned source.
+        article = json.loads(downloaded.read_text())
+        replacement = case / 'sources/unrelated.xml'
+        replacement.write_bytes(Path(article['original_xml_path']).read_bytes())
+        article['original_xml_path'] = str(replacement)
+        atomic(downloaded, article)
+        with __import__('sqlite3').connect(case / 'downloads.sqlite') as db:
+            artifact = json.loads(db.execute('SELECT artifact FROM slots').fetchone()[0])
+            artifact['source_sha256'] = file_hash(downloaded)
+            db.execute('UPDATE slots SET artifact=?', (json.dumps(artifact),))
+    else:
+        path = root / 'article_text.json'
+        article = json.loads(path.read_text())
+        article['sections'][0]['text'] += ' invented result'
+        atomic(path, article)
+        package = json.loads(args['source_package'].read_text())
+        package['sources'][0]['source_sha256'] = file_hash(path)
+        package.pop('package_sha256')
+        package['package_sha256'] = digest(package)
+        atomic(args['source_package'], package)
+    before = ledger_rows(budget)
+    with pytest.raises(BudgetStop):
+        IsolationRegistry(case, budget).issue(rid, **args)
+    assert ledger_rows(budget) == before
+    assert not list((case / 'request_recovery').glob('*.isolation.json'))
+
+
 @pytest.mark.parametrize("field", ["signature", "case", "source", "request", "flags"])
 def test_plain_json_flags_and_signed_payload_mutation_never_authorize(tmp_path, field):
     case, budget = environment(tmp_path)

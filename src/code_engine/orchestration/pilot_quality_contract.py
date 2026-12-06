@@ -11,7 +11,7 @@ from typing import Any
 from code_engine.discovery.ai_review_shadow import content_hash
 from code_engine.system_b.annotation_schemas.registry import canonical_json
 
-VERSION = "live_quality_contract_v1"
+VERSION = "live_quality_contract_v2_complete_judgments"
 APPENDIX_MARKER = "Machine-output appendix:\n"
 PACKETS_MARKER = "\nCandidate packets JSON (each candidate has its own evidence span and bounded context):\n"
 SCHEMA_MARKER = "\nOutput JSON schema:\n"
@@ -52,10 +52,40 @@ def _materials(payload: dict[str, Any], schema: dict[str, Any], frozen: dict[str
         raise ValueError("quality_contract_schema_drift")
 
 
+def live_quality_response_schema(payload: dict, schema: dict) -> dict:
+    """Bind the frozen strict shape to precisely the current candidate identities."""
+    value = copy.deepcopy(schema)
+    value["properties"]["source_group_id"] = {"const": payload["source_group_id"]}
+    judgments = value["properties"]["judgments"]
+    ids = [packet["candidate_id"] for packet in payload["candidate_packets"]]
+    judgments["minItems"] = judgments["maxItems"] = len(ids)
+    judgments["items"]["properties"]["candidate_id"] = {"enum": ids}
+    judgments["allOf"] = [{"contains": {"properties": {"candidate_id": {"const": cid}},
+                                       "required": ["candidate_id"]},
+                           "minContains": 1, "maxContains": 1} for cid in ids]
+    return value
+
+
+def _shape_example(payload, schema):
+    version = schema["properties"]["schema_version"]["const"]
+    keys = schema["properties"]["judgments"]["items"]["properties"]["criteria"]["required"]
+    return {"schema_version": version, "source_group_id": payload["source_group_id"],
+            "judgments": [{"schema_version": version, "candidate_id": item["candidate_id"],
+                           "criteria": {key: "UNRESOLVED" for key in keys},
+                           "evidence_support_reference": None} for item in payload["candidate_packets"]]}
+
+
 def _render_user(payload: dict, schema: dict, appendix: str) -> str:
     return (GROUP_PREFIX + payload["source_group_id"] + PACKETS_MARKER
             + canonical_json(payload["candidate_packets"]) + SCHEMA_MARKER
-            + canonical_json(schema) + "\n" + APPENDIX_MARKER + appendix)
+            + canonical_json(live_quality_response_schema(payload, schema))
+            + "\nStructural example only; UNRESOLVED here is a placeholder, not an assessment. "
+              "Every judgment MUST repeat schema_version, even though the root also has it:\n"
+            + canonical_json(_shape_example(payload, schema))
+            + "\nWhen evidence_segments are supplied, each text is a separate exact quote. "
+              "Table layout is context, not proof that experimental arms are linked. "
+              "Do not concatenate separate cells into a continuous quote. An evidence_support_reference "
+              "must be a substring of one individual evidence segment.\n" + APPENDIX_MARKER + appendix)
 
 
 def contract_identity(frozen_manifest: dict[str, Any]) -> dict[str, str]:
@@ -132,3 +162,28 @@ def validate_live_quality_manifest(manifest: dict[str, Any], frozen_manifest: di
     return validate_live_quality_request(request_body if request_body is not None else body,
                                         frozen_manifest=frozen_manifest,
                                         expected_payload=payload, expected_schema=schema)
+
+
+def validate_live_quality_response(response, *, payload, schema):
+    """One bound schema plus original scientific/evidence checks; no repair."""
+    from scripts import search_plan_v24_alpha317d_preregister_quality_v2_offline as quality
+    if not isinstance(response, dict):
+        raise ValueError("quality_response_object_required")
+    packets = payload["candidate_packets"]
+    visible = {}
+    by_id = {p["candidate_id"]: p for p in packets}
+    for packet in packets:
+        evidence = packet["evidence"]
+        if "evidence_segments" in evidence:
+            visible[packet["candidate_id"]] = "\n\n".join(row["text"] for row in evidence["evidence_segments"])
+        else:
+            visible[packet["candidate_id"]] = evidence["exact_evidence_span"] + "\n" + evidence["bounded_local_context"]
+    for judgment in response.get("judgments", []):
+        if not isinstance(judgment, dict):
+            raise ValueError("quality_judgment_object_required")
+        packet = by_id.get(judgment.get("candidate_id"))
+        reference = judgment.get("evidence_support_reference")
+        if packet and "evidence_segments" in packet["evidence"] and reference is not None:
+            if not isinstance(reference, str) or not any(reference in segment["text"] for segment in packet["evidence"]["evidence_segments"]):
+                raise ValueError("quality_reference_crosses_evidence_segments")
+    return quality.validate_response(response, payload["source_group_id"], set(visible), visible, schema)

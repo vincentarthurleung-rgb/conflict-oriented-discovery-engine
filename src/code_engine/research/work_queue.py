@@ -13,6 +13,7 @@ class WorkQueue:
             db.execute('CREATE TABLE IF NOT EXISTS work(kind TEXT, identity TEXT, payload TEXT, state TEXT, result TEXT, reason TEXT, PRIMARY KEY(kind,identity))')
             db.execute('CREATE INDEX IF NOT EXISTS work_state ON work(kind,state,identity)')
             db.execute('CREATE TABLE IF NOT EXISTS work_priority(kind TEXT,identity TEXT,priority INTEGER,evidence TEXT,PRIMARY KEY(kind,identity))')
+            db.execute('CREATE TABLE IF NOT EXISTS work_lease_history(sequence INTEGER PRIMARY KEY,kind TEXT,identity TEXT,previous_state TEXT,state TEXT,reason TEXT,recorded_at TEXT DEFAULT CURRENT_TIMESTAMP)')
 
     def prioritize(self,kind,key,assessment):
         if type(assessment.get('priority')) is not int or assessment.get('queue_action')!='retain':raise ValueError('non_excluding_priority_required')
@@ -43,14 +44,31 @@ class WorkQueue:
     def recover(self):
         # Called only under the case execution lock. External model unknowns
         # remain in the independent cumulative ledger and still block sending.
-        with self.tx() as db: db.execute("UPDATE work SET state='PENDING' WHERE state='LEASED'")
+        return self.release_leases(reason='execution_restart_recovered_lease')
 
-    def claim(self, kind, size):
+    def release_leases(self, *, reason):
+        """Release execution ownership only, under the case execution lock.
+
+        Failure/results and model ledger entries are never reset. The transition
+        history distinguishes a recovered crash lease from unattempted work.
+        """
         with self.tx() as db:
-            rows = [dict(r) for r in db.execute("SELECT w.* FROM work w LEFT JOIN work_priority p ON p.kind=w.kind AND p.identity=w.identity WHERE w.kind=? AND w.state='PENDING' ORDER BY coalesce(p.priority,20),w.identity LIMIT ?", (kind,size))]
+            rows=db.execute("SELECT kind,identity FROM work WHERE state='LEASED'").fetchall()
+            for kind,key in rows:
+                db.execute("INSERT INTO work_lease_history(kind,identity,previous_state,state,reason) VALUES(?,?,'LEASED','PENDING',?)",(kind,key,reason))
+            db.execute("UPDATE work SET state='PENDING' WHERE state='LEASED'")
+        return len(rows)
+
+    def claim(self, kind, size, *, identities=None):
+        with self.tx() as db:
+            condition = '' if identities is None else ' AND w.identity IN (' + ','.join('?' for _ in identities) + ')'
+            if identities is not None and not identities:return []
+            args = [kind, *(identities or []), size]
+            rows = [dict(r) for r in db.execute("SELECT w.* FROM work w LEFT JOIN work_priority p ON p.kind=w.kind AND p.identity=w.identity WHERE w.kind=? AND w.state='PENDING'"+condition+" ORDER BY coalesce(p.priority,20),w.identity LIMIT ?", args)]
             for row in rows:
                 if digest(json.loads(row['payload'])) != row['identity']: raise ValueError('work_payload_hash_drift')
                 db.execute("UPDATE work SET state='LEASED' WHERE kind=? AND identity=?", (kind,row['identity']))
+                db.execute("INSERT INTO work_lease_history(kind,identity,previous_state,state,reason) VALUES(?,?,'PENDING','LEASED','execution_claim')",(kind,row['identity']))
         return rows
 
     def settle(self, kind, key, state, result=None, reason=None):
@@ -59,6 +77,7 @@ class WorkQueue:
             if db.execute('UPDATE work SET state=?,result=?,reason=? WHERE kind=? AND identity=? AND state=\'LEASED\'',
                           (state,canonical(result) if result is not None else None,reason,kind,key)).rowcount != 1:
                 raise ValueError('work_lease_required')
+            db.execute("INSERT INTO work_lease_history(kind,identity,previous_state,state,reason) VALUES(?,?,'LEASED',?,?)",(kind,key,state,reason))
 
     def rows(self, kind, state=None):
         # Bounded DB cursor; caller must not mutate this iterator's connection.

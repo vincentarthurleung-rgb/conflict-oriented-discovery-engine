@@ -26,29 +26,66 @@ STAGES=tuple(x for stage in STAGES_V5 for x in ((stage,'observation_applicabilit
 STAGES_V7=tuple(x for stage in STAGES if stage!='observation_applicability' for x in ((stage,'machine_scientific_admission','observation_applicability') if stage=='source_grounded_linkage' else
     (stage,'machine_publication') if stage=='hypothesis' else (stage,)))
 
+STAGES_V10=tuple(x for stage in STAGES_V7 for x in ((stage,'machine_experimental_fact_publication') if stage=='machine_scientific_admission' else (stage,)))
+
+# v8 is the historical exhaustive contract. Its provisional delivery envelope
+# remains unchanged. v9 adds recovery transport semantics without changing the
+# ordered scientific stages or granting any review/publication authority.
+CASE_STAGE_CONTRACTS={
+    'case_stages_v1':STAGES_V1,'case_stages_v2':STAGES_V2,
+    'case_stages_v3':STAGES_V3,'case_stages_v4':STAGES_V4,
+    'case_stages_v5':STAGES_V5,'case_stages_v6':STAGES,
+    'case_stages_v7':STAGES_V7,'case_stages_v8':STAGES_V7,
+    'case_stages_v9_recovery':STAGES_V7,'case_stages_v10_scientific_layers':STAGES_V10,
+    'case_stages_v11_consolidated_repair':STAGES_V10,
+}
+
+def expected_case_stages(version):
+    """Resolve an explicit contract; only absent legacy versions mean v1."""
+    if version is None:return STAGES_V1
+    if not isinstance(version,str) or version not in CASE_STAGE_CONTRACTS:
+        raise ValueError('unknown_case_stage_contract')
+    return CASE_STAGE_CONTRACTS[version]
+
+def _recovery_machine_profile(manifest):
+    recovery=manifest.get('stage_contract_version')=='case_stages_v9_recovery'
+    if recovery and manifest.get('execution_profile')!='machine-reviewed-v1':
+        raise ValueError('recovery_case_requires_explicit_machine_profile')
+    layered=manifest.get('stage_contract_version') in ('case_stages_v10_scientific_layers','case_stages_v11_consolidated_repair')
+    if layered and manifest.get('execution_profile')!='machine-reviewed-v2':
+        raise ValueError('layered_case_requires_explicit_v2_profile')
+    return recovery or layered
+
 def make_case_package(manifest:dict,*,pairs:list[dict],artifacts:list[dict],costs:dict)->dict:
+    expected_case_stages(manifest.get('stage_contract_version'))
+    recovery_machine=_recovery_machine_profile(manifest)
     package={**ShadowAuthority().model_dump(mode='json'),'schema_version':'ai_provisional_case_attempt_v1',
              'case_id':manifest['case_id'],'evidence_mode':manifest['evidence_mode'],
              'question':manifest['question'],'terminal_state':manifest['terminal_state'],
              'reason':manifest['terminal_reason'],'sources':manifest.get('sources',[]),
              'run_manifest':manifest,'pair_packages':pairs,'artifacts':artifacts,'costs':costs,
              'uncertainty':'Missing evidence, failed stages and unresolved scientific judgments are retained; a terminal report is not a scientific finding.'}
-    if manifest.get('stage_contract_version')=='case_stages_v7':
+    if manifest.get('stage_contract_version')=='case_stages_v7' or recovery_machine:
         package.update(schema_version='system_a_machine_case_attempt_v1',scope='MACHINE_REVIEWED_RESEARCH_RUN',
             scientific_authorization=bool(manifest.get('machine_publication_summary',{}).get('formal_conflicts')),human_gold=False,
-            authority_label='SYSTEM_A_MACHINE_REVIEWED_NOT_HUMAN_GOLD',namespace='system_a_machine_review',execution_path='machine_reviewed',shadow_only=False)
+            authority_label='SYSTEM_A_MACHINE_REVIEWED_NOT_HUMAN_GOLD',
+            namespace='system_a_machine_review_v2' if manifest.get('stage_contract_version') in ('case_stages_v10_scientific_layers','case_stages_v11_consolidated_repair') else 'system_a_machine_review',
+            execution_path='machine_reviewed',shadow_only=False)
     package['package_sha256']=content_hash(package);validate_case_package(package);return package
 
 
 def validate_case_package(p):
     if p.get('schema_version')=='ai_provisional_review_package_v1':return validate_review_package(p)
+    m=p['run_manifest']
+    expected=expected_case_stages(m.get('stage_contract_version'))
+    recovery_machine=_recovery_machine_profile(m)
     machine=p.get('schema_version')=='system_a_machine_case_attempt_v1'
+    if recovery_machine and not machine:raise ValueError('invalid_machine_package_authority')
     if not machine:ShadowAuthority.model_validate({k:p[k] for k in ShadowAuthority.model_fields})
-    elif p.get('human_gold') is not False or p.get('run_manifest',{}).get('stage_contract_version')!='case_stages_v7':raise ValueError('invalid_machine_package_authority')
+    elif p.get('human_gold') is not False or not (m.get('stage_contract_version')=='case_stages_v7' or recovery_machine):raise ValueError('invalid_machine_package_authority')
     if p.get('schema_version') not in ('ai_provisional_case_attempt_v1','system_a_machine_case_attempt_v1') or p.get('terminal_state') not in CASE_TERMINALS:raise ValueError('invalid_case_attempt_terminal')
     if p.get('evidence_mode') not in ('authentic_seen_replay','authorized_new_pilot','development_research_run'):raise ValueError('synthetic_or_unknown_case_mode')
     if content_hash({k:v for k,v in p.items() if k!='package_sha256'})!=p.get('package_sha256'):raise ValueError('case_package_hash_mismatch')
-    m=p['run_manifest']
     if p['evidence_mode']=='development_research_run' and m.get('scope',{}).get('review_scope')!='DEVELOPMENT_RESEARCH_RUN':raise ValueError('development_scope_required')
     if m['case_id']!=p['case_id'] or m['terminal_state']!=p['terminal_state'] or m['sources']!=p['sources'] or m['question']!=p['question'] or m['terminal_reason']!=p['reason']:raise ValueError('case_manifest_binding_mismatch')
     previous=m['input_sha256'];stage_names=[]
@@ -56,7 +93,6 @@ def validate_case_package(p):
         if s['case_id']!=p['case_id'] or s['status'] not in STAGE_STATES or not s['reason'] or s['previous_sha256']!=previous:raise ValueError('case_stage_lineage_invalid')
         if content_hash({k:v for k,v in s.items() if k!='stage_sha256'})!=s['stage_sha256']:raise ValueError('case_stage_hash_mismatch')
         previous=s['stage_sha256'];stage_names.append(s['stage'])
-    expected={'case_stages_v8':STAGES_V7,'case_stages_v7':STAGES_V7,'case_stages_v6':STAGES,'case_stages_v5':STAGES_V5,'case_stages_v4':STAGES_V4,'case_stages_v3':STAGES_V3,'case_stages_v2':STAGES_V2}.get(m.get('stage_contract_version'),STAGES_V1)
     if tuple(stage_names)!=expected or previous!=m['stage_chain_tip']:raise ValueError('case_stage_chain_invalid')
     for a in p['artifacts']:
         import hashlib

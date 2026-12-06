@@ -33,7 +33,11 @@ class AtlasWorkspaceRoleTests(unittest.TestCase):
             pharma=create_app(root,root,require_auth=True,users_file=users,secret_key="x",testing=True).test_client()
             self.assertEqual(self.login_as(pharma,"pharma").status_code,302)
             self.assertEqual(pharma.get("/api/session").get_json()["allowed_modes"],["pharma"])
-            for path in ("/","/cases","/evidence","/graph","/help"):
+            landing=pharma.get("/",follow_redirects=False)
+            self.assertEqual(landing.status_code,302)
+            self.assertEqual(landing.headers["Location"],"/discover")
+            self.assertEqual(pharma.get(landing.headers["Location"]).status_code,200)
+            for path in ("/cases","/evidence","/graph","/help"):
                 self.assertEqual(pharma.get(path).status_code,200,path)
             for path in ("/review","/progress","/dev"):
                 self.assertEqual(pharma.get(path).status_code,403,path)
@@ -42,12 +46,20 @@ class AtlasWorkspaceRoleTests(unittest.TestCase):
             reviewer=create_app(root,root,require_auth=True,users_file=users,secret_key="x",testing=True).test_client()
             self.assertEqual(self.login_as(reviewer,"reviewer").status_code,302)
             self.assertEqual(reviewer.get("/api/session").get_json()["allowed_modes"],["pharma","reviewer"])
+            landing=reviewer.get("/",follow_redirects=False)
+            self.assertEqual(landing.status_code,302)
+            self.assertEqual(landing.headers["Location"],"/review")
+            self.assertEqual(reviewer.get(landing.headers["Location"]).status_code,200)
             self.assertEqual(reviewer.get("/review").status_code,200)
             self.assertEqual(reviewer.get("/progress").status_code,200)
             self.assertEqual(reviewer.get("/dev").status_code,403)
 
             developer=create_app(root,root,require_auth=True,users_file=users,secret_key="x",testing=True).test_client()
             self.assertEqual(self.login_as(developer,"developer").status_code,302)
+            landing=developer.get("/",follow_redirects=False)
+            self.assertEqual(landing.status_code,302)
+            self.assertEqual(landing.headers["Location"],"/console")
+            self.assertEqual(developer.get(landing.headers["Location"]).status_code,200)
             self.assertEqual(developer.get("/dev").status_code,200)
 
 

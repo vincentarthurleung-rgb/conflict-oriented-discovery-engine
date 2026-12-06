@@ -228,7 +228,7 @@ def _budget(case, request):
     return result
 
 
-def _queue(case, run):
+def _queue(case, run, activity):
     progress = run / "exhaustive_progress.json"
     if not progress.is_file():
         return {"status": "NOT_CREATED", "counts": {}}
@@ -241,15 +241,24 @@ def _queue(case, run):
             counts = {}
             for row in db.execute("SELECT kind,state,count(*) AS n FROM work GROUP BY kind,state"):
                 counts.setdefault(row["kind"], {})[row["state"]] = row["n"]
+        from .reporting import partial_work_inventory
         return {"status": "OBSERVED", "path": str(path), "counts": counts,
                 "incomplete": any(n for states in counts.values() for state, n in states.items()
                                   if state not in ("DONE", "EXCLUDED")),
-                "leases_are_activity_evidence": False}
+                "leases_are_activity_evidence": False,
+                "lease_observation": {
+                    "recorded_leases": {kind:states.get("LEASED",0) for kind,states in counts.items()},
+                    "worker_activity": activity["state"],
+                    "status": "STALE_OR_ABANDONED" if activity["state"]=="inactive" and any(
+                        states.get("LEASED",0) for states in counts.values()) else "ASSIGNMENTS_ONLY_NOT_WORKER_PROOF",
+                    "active_workers_inferred_from_leases": False},
+                "partial_progress": partial_work_inventory(
+                    case,work,case_id=case.name)}
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
         return {"status": "UNVERIFIED", "counts": {}, "error": type(error).__name__ + ":" + str(error)}
 
 
-def _publication(case, offline):
+def _publication(case, offline, controls=None):
     root = case / ("machine_results_offline" if offline else "machine_results")
     snapshot = root / "atlas_snapshot.json"
     result = {"status": "NOT_PUBLISHED", "active_formal_conflicts": 0,
@@ -259,15 +268,31 @@ def _publication(case, offline):
     try:
         from .machine_authority import MachineAuthority, runtime_inputs
         from .machine_publication import PublicationStore
-        from .machine_policy import POLICY_SHA256
-        data = _json(snapshot); runtime = runtime_inputs()
-        if data.get("runtime_sha256") != digest(runtime) or data.get("policy_sha256") != POLICY_SHA256:
-            return {**result, "status": "HISTORICAL_RUNTIME_OR_POLICY", "recorded_formal_conflicts": len(data.get("formal_conflicts", []))}
+        from .machine_policy import policy_for
+        data = _json(snapshot)
+        selected=policy_for((controls or {}).get('execution_profile','machine-reviewed-v1'))
+        if (data.get('policy_sha256')!=digest(selected) or
+                selected['version']==1 and data.get('runtime_sha256')!=digest(runtime_inputs())):
+            return {**result,'status':'HISTORICAL_RUNTIME_OR_POLICY',
+                'recorded_formal_conflicts':len(data.get('formal_conflicts',[])),
+                'recorded_experimental_facts':len(data.get('experimental_facts',[]))}
+        options={'identity_resources':None,'policy_binding':None}
+        if controls and controls.get('execution_config'):
+            from .scientific_binding import resolve_policy
+            options=resolve_policy(case,_json(controls['execution_config']),controls)
         authority_root = case / (".machine_authority_offline" if offline else ".machine_authority")
         # Reuse existing verification methods without their mutating constructors.
         authority = object.__new__(MachineAuthority)
         authority.root = authority_root; authority.fixture = offline
+        authority.policy=selected;authority.policy_id=selected['id'];authority.policy_sha256=digest(selected)
+        authority.identity_resources=options['identity_resources'];authority.policy_binding=options['policy_binding'];authority.bindings={}
+        authority.review_field_contract=options.get('review_field_contract')
         authority.namespace = "offline_machine_review_test" if offline else "system_a_machine_review"
+        if selected['version']==2:authority.namespace+='_v2'
+        runtime=authority._runtime_inputs()
+        if data.get("runtime_sha256") != digest(runtime) or data.get("policy_sha256") != authority.policy_sha256:
+            return {**result, "status": "HISTORICAL_RUNTIME_OR_POLICY", "recorded_formal_conflicts": len(data.get("formal_conflicts", [])),
+                    'recorded_experimental_facts':len(data.get('experimental_facts',[]))}
         authority.runtime_files = runtime; authority.runtime_sha256 = digest(runtime)
         authority._key = (authority_root / ".issuer_key").read_bytes()
         if data.get("namespace") != authority.namespace:
@@ -276,7 +301,12 @@ def _publication(case, offline):
         with _ro(root / "results.sqlite") as db:
             current = {row["identity"]: json.loads(row["payload"]) for row in db.execute("SELECT identity,payload FROM results WHERE active=1")}
         valid = [decision for decision in current.values() if publisher.valid(decision)]
-        return {**result, "status": "CURRENT_VERIFIED", "active_decisions": len(valid),
+        facts=[]
+        if selected['version']==2:
+            with _ro(root/'results.sqlite') as db:
+                facts=[json.loads(row['payload']) for row in db.execute('SELECT payload FROM experimental_facts WHERE active=1')]
+            facts=[fact for fact in facts if publisher.valid_fact(fact)]
+        return {**result, 'active_experimental_facts':len(facts), "status": "CURRENT_VERIFIED", "active_decisions": len(valid),
                 "invalidated_or_unverified_decisions": len(current)-len(valid),
                 "active_formal_conflicts": sum(bool(d.get("formal_conflict_confirmed")) for d in valid),
                 "fixture_namespace": offline}
@@ -309,6 +339,10 @@ def project_status(case_root, run_path):
     effective = recorded
     if not bound or seal_status == "INVALID":
         effective = "UNVERIFIED"
+    elif activity["state"] == "active":
+        # A completed acquisition substage can leave the overall recorded
+        # status partial while the verified owner is processing papers.
+        effective = "RUNNING"
     elif activity["state"] == "inactive" and recorded == "RUNNING":
         effective = "INTERRUPTED"
     stages = {}
@@ -316,7 +350,13 @@ def project_status(case_root, run_path):
         stages[key] = {"recorded_status": row.get("status"), "effective_status": row.get("status"), "reason": row.get("reason", "")}
         if row.get("status") == "RUNNING" and activity["state"] != "active":
             stages[key]["effective_status"] = "STOPPED_WITH_RUN" if seal_status == "VALID" else "INTERRUPTED" if activity["state"] == "inactive" else "UNVERIFIED"
-    budget = _budget(case, request); queue = _queue(case, run)
+    budget = _budget(case, request); queue = _queue(case, run, activity)
+    from .execution_accounting import for_run
+    try:
+        accounting=for_run(run,budget['requests'])
+    except (OSError,ValueError,KeyError,TypeError) as error:
+        accounting={'status':'UNVERIFIED','error':str(error),'financial_authority':False}
+        errors.append('execution_accounting_unverified')
     resume_blockers = list(errors) + list(budget["blockers"])
     if activity["state"] == "active": resume_blockers.append("EXECUTION_ALREADY_ACTIVE")
     if activity["state"] == "unverified": resume_blockers.append("EXECUTION_OWNER_UNVERIFIED")
@@ -327,6 +367,13 @@ def project_status(case_root, run_path):
         case_id=request["case_id"], cli_cap=request.get("controls", {}).get("model_budget_usd", "0"),
         offline=bool(request.get("controls", {}).get("offline")))
     resume_blockers += config["blockers"]
+    if config['status']=='VALID' and request.get('controls',{}).get('execution_profile') in ('machine-reviewed-v1','machine-reviewed-v2'):
+        try:
+            from .scientific_binding import resolve_policy, validate_task_binding
+            resolve_policy(case,config['config'],request['controls'])
+            validate_task_binding(case,config['config'],request['controls'],request['query'])
+        except (OSError,ValueError,KeyError,TypeError) as error:
+            resume_blockers.append('SCIENTIFIC_POLICY_BINDING_INVALID:'+str(error))
     if config["status"] == "VALID" and budget.get("accounted_nusd") is not None:
         cap = min(Decimal(str(config["config"][key])) for key in ("case_cap_usd", "total_cap_usd")) * 10**9
         if budget["accounted_nusd"] >= cap: resume_blockers.append("BUDGET_EXHAUSTED")
@@ -335,10 +382,13 @@ def project_status(case_root, run_path):
     return {"schema_version": VERSION, "observed_at": _now(), "case_id": request["case_id"], "run_id": request["run_id"],
             "seal_integrity": seal_status, "request_binding_valid": bound,
             "recorded_status": recorded, "effective_status": effective, "activity": activity,
-            "stages": stages, "budget": budget, "queue": queue,
+            "stages": stages, "budget": budget, "queue": queue,'execution_accounting':accounting,
             "scientific": {"recorded_counts": {key: counts.get(key) for key in ("experimental_records", "formal_admitted_records", "pending_review_records", "L4_decisions", "published_conflicts")},
                            "status": "SEALED_DIAGNOSTICS" if seal_status == "VALID" else "NOT_VERIFIED",
-                           "publication": _publication(case, bool(request.get("controls", {}).get("offline"))),
+                           "count_states": {key:("RECORDED_SEALED_DIAGNOSTIC" if counts.get(key) is not None else "UNKNOWN_NOT_ZERO")
+                               for key in ("experimental_records", "formal_admitted_records", "pending_review_records", "L4_decisions", "published_conflicts")},
+                           "partial_progress": queue.get("partial_progress"),
+                           "publication": _publication(case, bool(request.get("controls", {}).get("offline")),request.get("controls",{})),
                            "scientific_authorization_granted_by_projection": False},
             "readiness": {"configuration": {k:v for k,v in config.items() if k != "config"},
                           "resume": "BLOCKED" if resume_blockers else "OTHER_PAPERS_ONLY" if budget["isolated_unknown_nusd"] else "READY_FOR_AUTHORIZED_ATTEMPT",

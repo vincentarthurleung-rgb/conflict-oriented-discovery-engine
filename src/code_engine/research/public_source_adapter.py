@@ -14,7 +14,7 @@ import secrets
 
 from code_engine.construction import handoff_adapter as construction_adapter
 from code_engine.fulltext.source_windows import construction_window, jats_source_view, plan_windows
-from code_engine.research.blind_source_projection import VERSION as BLINDING_VERSION, mask_text, verify_projection
+from code_engine.research.blind_source_projection import VERSION as BLINDING_VERSION, TABLE_IDENTITY_VERSION, IDENTIFIER, mask_text, mask_own_identity_text, verify_projection
 from code_engine.research.public_oa import _write, validate_public_oa_package
 
 VERSION = 'public_oa_construction_adapter_v1'
@@ -44,7 +44,7 @@ def _pin(path):
     return {'path': str(path), 'artifact_path': str(path), 'sha256': _hash(path.read_bytes())}
 
 
-def materialize_public_oa(package_path, metadata, output_root):
+def materialize_public_oa(package_path, metadata, output_root, *, structural_tables=False):
     """Create a complete blinded article and a bounded initial construction view.
 
     The article preserves every region/disposition from ``jats_source_view``.
@@ -58,34 +58,43 @@ def materialize_public_oa(package_path, metadata, output_root):
     xml_pin = _pin(package_path.parent / 'source.xml')
     publication_key = package['publication_key']
     work_key = 'source_' + _hash(publication_key)[:24]
-    root = Path(output_root).resolve() / _hash(_bytes({'version': VERSION, 'package_sha256': package_pin['sha256']}))
-    original = jats_source_view(xml_pin['path'], identity)
+    version = 'public_oa_structural_construction_adapter_v2' if structural_tables else VERSION
+    blind_version = TABLE_IDENTITY_VERSION if structural_tables else BLINDING_VERSION
+    masker = mask_own_identity_text if structural_tables else mask_text
+    root = Path(output_root).resolve() / _hash(_bytes({'version': version, 'package_sha256': package_pin['sha256']}))
+    original = jats_source_view(xml_pin['path'], identity,structural_tables=structural_tables)
     if not original['sections']:
         raise ValueError('public_oa_supported_source_regions_required')
     original_ref = _save(root / 'original_source_view.json', original)
     projected = copy.deepcopy(original)
     regions = []
     for before, after in zip(original['sections'], projected['sections']):
-        after['text'], redactions = mask_text(before['text'], identity)
-        after['section_title'], _ = mask_text(before.get('section_title', ''), identity)
+        after['text'], redactions = masker(before['text'], identity)
+        after['section_title'], _ = masker(before.get('section_title', ''), identity)
         after['text_sha256'] = _hash(after['text'])
         regions.append({'region_id': before['source_region_id'], 'source_xpath': before['source_xpath'],
             'characters': len(before['text']), 'original_sha256': _hash(before['text']),
             'projected_sha256': _hash(after['text']), 'redactions': redactions,
             'coordinate_map': 'identity_unicode_character_offsets'})
-    mapping = {'schema_version': BLINDING_VERSION, 'original_source': original_ref,
+    if structural_tables and any(IDENTIFIER.search(section['text']+' '+section.get('section_title',''))
+                                  for section in projected['sections']):
+        raise ValueError('public_oa_model_identity_leak')
+    mapping = {'schema_version': blind_version, 'original_source': original_ref,
         'original_normalized_jats': xml_pin, 'handoff_sha256': package_pin['sha256'],
         'regions': regions, 'masked_spans_are_not_verbatim_evidence': True,
         'scientific_authorization': False}
+    if structural_tables:
+        mapping.update(verified_identity=identity,
+            masking_policy='exact_current_source_identity_only_other_identifiers_unchanged')
     map_ref = _save(root / 'identity_character_map.json', mapping)
-    projected.update(source_format='blinded_complete_jats_region_view_v1',
-        blinding_projection_version=BLINDING_VERSION, blinding_character_map=map_ref,
+    projected.update(source_format='blinded_complete_jats_region_view_v3' if structural_tables else 'blinded_complete_jats_region_view_v1',
+        blinding_projection_version=blind_version, blinding_character_map=map_ref,
         publication_key=publication_key, source_work_key=work_key,
         article_path=str(root / 'article_text.json'))
     verify_projection(projected)
     article_ref = _save(root / 'article_text.json', projected)
     token_path = root / 'opaque_source_token.json'
-    binding = {'source_package_sha256': package_pin['sha256'], 'adapter_version': VERSION,
+    binding = {'source_package_sha256': package_pin['sha256'], 'adapter_version': version,
         'publication_key': publication_key, 'source_work_key': work_key}
     if token_path.exists():
         token_record = json.loads(token_path.read_bytes())
@@ -112,14 +121,14 @@ def materialize_public_oa(package_path, metadata, output_root):
         heading for paragraph in document['paragraphs'] for heading in paragraph['section_headings'])
     if mask_text(visible, identity)[0] != visible:
         raise ValueError('public_oa_model_identity_leak')
-    handoff = {'schema_version': HANDOFF, 'adapter_version': VERSION,
+    handoff = {'schema_version': HANDOFF, 'adapter_version': version,
         'source_package': package_pin, 'raw_jats_reference': xml_pin,
         'source_identity': identity, 'publication_key': publication_key, 'source_work_key': work_key,
         'article': article_ref, 'blinding_character_map': map_ref,
         'source_validation_only': True, 'scientific_authorization': False,
         'historical_evidence': False, 'scientific_result': False}
     handoff_ref = _save(root / 'handoff.json', handoff)
-    envelope = {'schema_version': ENVELOPE, 'adapter_version': VERSION,
+    envelope = {'schema_version': ENVELOPE, 'adapter_version': version,
         'construction_document': document,
         'construction_document_sha256': _hash(construction_adapter.canonical(document)),
         'construction_scope': {'mode': 'initial_window_only', 'complete_source_requires_windows': True,
@@ -134,7 +143,7 @@ def materialize_public_oa(package_path, metadata, output_root):
             'normalization_note': 'raw original JATS; source-view text normalization is explicitly versioned',
             'opaque_source_token': token, 'opaque_source_token_sha256': _hash(token),
             'opaque_source_token_authority': token_record['generation'],
-            'blinding_character_map': map_ref, 'blinding_projection_version': BLINDING_VERSION},
+            'blinding_character_map': map_ref, 'blinding_projection_version': blind_version},
         'model_visible_public_source_identity_fields': [], 'builder_or_quality_result': False,
         'scientific_authorization': False}
     envelope_ref = _save(root / 'construction_envelope.json', envelope)

@@ -19,8 +19,12 @@ def test_case_contract_explains_capabilities_and_next_level_metadata():
     case = api.dispatch("/api/cases")[1]["items"][0]
     assert case["display_name"]
     assert case["research_question"]
-    assert set(case["capabilities"]) == {"fulltext", "reasoning", "context", "reentry"}
-    assert case["capabilities"]["reasoning"] in {"available", "partial", "unavailable"}
+    # This legacy fixture has fulltext evidence but no declared capability
+    # metadata or produced reasoning/context artifacts. Keep absence explicit.
+    assert case["capabilities"] == {
+        "fulltext":"available", "reasoning":"artifact_missing", "context":"artifact_missing",
+        "reentry":"available", "formal_conflict":"legacy_unknown", "details":{},
+    }
     assert "formal_conflict_count" in case
     assert "paper_count" in case
 
@@ -51,9 +55,11 @@ def test_reasoning_unavailable_is_explicit_and_does_not_infer_steps():
     api, _ = _api()
     dossier_id = api.dossiers.resolve(api.triples[0]["triple_id"])
     reasoning = api.dispatch(f"/api/dossier/{dossier_id}/reasoning")[1]
-    assert reasoning["status"] == "unavailable"
+    assert reasoning["status"] == "artifact_missing"
     assert reasoning["items"] == []
-    assert reasoning["missing_message"] == "该运行未生成全文推理证据链。"
+    assert reasoning["total"] == reasoning["usable_count"] == 0
+    assert reasoning["technical_reason"] is None
+    assert reasoning["missing_message"] == "该运行未生成全文实验推理链。"
 
 
 def test_normal_user_views_gate_raw_details_by_developer_permission():

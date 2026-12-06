@@ -53,12 +53,51 @@ def send_transport(transport, provider, body, trace, *, fixture=False):
     return dispatch(Backend(),provider,body,trace)
 
 
-def recover_cache(cache, key, budget, identity, *, logical_id=None):
-    """No new sends; settlement plus exact response/usage identity is mandatory."""
+def _cache_logical_alias(row, budget, identity, logical_id, *, request_body=None):
+    """A cache hit reuses original transport, never relabels its billing work.
+
+    Only a current exact-body renderer can alias same-stage raw requests. The
+    original receipt still needs its signed case/logical/attempt/usage proof.
+    Planner IDs and unsigned historical caches retain exact-logical semantics.
+    Source identity isolation remains the executor's source-entry guard.
+    """
+    original=row['logical_id']
+    alias=logical_id is not None and original!=logical_id
+    isolation=getattr(budget,'isolation',None)
+    if isolation is not None:
+        isolation.assert_logical_allowed(original)
+        if logical_id is not None:isolation.assert_logical_allowed(logical_id)
+    if alias:
+        suffix=':'+digest(identity)
+        stage=row['model_key']
+        def raw_lane(value):
+            if not isinstance(value,str) or not value.endswith(suffix):return None
+            stem=value[:-len(suffix)]
+            if stem.startswith('acceptance:'+stage+':') and stem[len('acceptance:'+stage+':'):]:
+                return 'acceptance'
+            if stem.startswith(stage+':') and stem[len(stage)+1:]:return 'ordinary'
+            return None
+        origin_lane=raw_lane(original)
+        if (request_body is None or stage=='planner' or origin_lane is None or raw_lane(logical_id)!=origin_lane):
+            raise BudgetStop('cached_response_verified_settled_receipt_required')
+        root=Path(budget.path).parent/'attempt_evidence'
+        if not (root/'requests'/hashlib.sha256(row['request_id'].encode()).hexdigest()).is_dir():
+            raise BudgetStop('cache_alias_original_signed_transport_required')
+    return alias
+
+
+def recover_cache(cache, key, budget, identity, *, logical_id=None, request_body=None):
+    """Recover only settled exact requests; no new sends or ledger changes.
+
+    Request bodies from captures/current rendering are candidates, authenticated
+    against signed original binding digests before a redacted trace is reused.
+    """
+    if request_body is not None and (not isinstance(request_body,dict) or identity.get('body_sha256')!=digest(request_body)):
+        raise BudgetStop('recovery_current_request_body_identity_mismatch')
     if (cache.root/(key+'.json')).exists():
         value=cache.load(key)
         if hasattr(budget,'case_id'):
-            _validate_cached(value,key,budget,identity,logical_id=logical_id)
+            _validate_cached(value,key,budget,identity,logical_id=logical_id,request_body=request_body)
         return
     if not (cache.root/(key+'.pending')).exists():
         return
@@ -69,14 +108,28 @@ def recover_cache(cache, key, budget, identity, *, logical_id=None):
     if (row['case_id']!=pending['case_id'] or getattr(budget,'case_id',row['case_id'])!=row['case_id']
         or key!='raw_v1_'+digest(identity)
         or row['request_id']!=hashlib.sha256(canonical([row['case_id'],row['logical_id'],row['attempt']]).encode()).hexdigest()
-        or (row['logical_id']!=logical_id if logical_id is not None else hasattr(budget,'isolation') and not row['logical_id'].endswith(':'+digest(identity)))):
+        or (row['state']=='RESERVED' and logical_id is not None and row['logical_id']!=logical_id)
+        or (logical_id is None and hasattr(budget,'isolation') and not row['logical_id'].endswith(':'+digest(identity)))):
         raise BudgetStop('settled_response_request_identity_mismatch')
     if row['state']=='RESERVED':return row['request_id']
+    _cache_logical_alias(row,budget,identity,logical_id,request_body=request_body)
     captured=cache.root/(key+'.captured')
     evidence_root=Path(budget.path).parent/'attempt_evidence'
     if (evidence_root/'requests'/hashlib.sha256(row['request_id'].encode()).hexdigest()).exists():
         from .reconciliation import recover_settled_response
-        value=recover_settled_response(budget,row['request_id'],evidence_root=evidence_root,expected_identity=identity)
+        candidate_body=request_body
+        if captured.exists():
+            captured_value=json.loads(captured.read_text())
+            if (captured_value.get('sha256')!=digest({k:v for k,v in captured_value.items() if k!='sha256'})
+                or captured_value.get('origin_case_id')!=row['case_id']
+                or captured_value.get('request_id')!=row['request_id']
+                or captured_value.get('raw_request_identity')!=identity
+                or identity.get('body_sha256')!=digest(captured_value.get('request_body'))
+                or (request_body is not None and captured_value.get('request_body')!=request_body)):
+                raise BudgetStop('captured_request_reconstruction_binding_mismatch')
+            candidate_body=captured_value['request_body']
+        value=recover_settled_response(budget,row['request_id'],evidence_root=evidence_root,
+                                       expected_identity=identity,request_body=candidate_body)
         value.pop('transport_response_bytes',None)
     elif captured.exists():
         value=json.loads(captured.read_text())
@@ -105,12 +158,12 @@ def recover_cache(cache, key, budget, identity, *, logical_id=None):
             raise BudgetStop('legacy_captured_original_response_required')
     else:
         from .reconciliation import recover_settled_response
-        value=recover_settled_response(budget,row['request_id'],evidence_root=Path(budget.path).parent/'attempt_evidence',expected_identity=identity)
+        value=recover_settled_response(budget,row['request_id'],evidence_root=Path(budget.path).parent/'attempt_evidence',expected_identity=identity,request_body=request_body)
         value.pop('transport_response_bytes',None)
     cache.store(key,{**value,'settlement':'verified'})
 
 
-def _validate_cached(value,key,budget,identity, *, logical_id=None):
+def _validate_cached(value,key,budget,identity, *, logical_id=None, request_body=None):
     rows=budget.snapshot(budget.case_id)['requests']
     row=next((r for r in rows if r['request_id']==value.get('request_id')),None)
     raw=value.get('raw_provider_response') or {};tokens=raw.get('usage') or {};usage=value.get('usage') or {}
@@ -118,11 +171,14 @@ def _validate_cached(value,key,budget,identity, *, logical_id=None):
         or value.get('settlement')!='verified' or value.get('raw_request_identity')!=identity
         or key!='raw_v1_'+digest(identity)
         or identity.get('body_sha256')!=digest(value.get('request_body'))
-        or (row['logical_id']!=logical_id if logical_id is not None else hasattr(budget,'isolation') and not row['logical_id'].endswith(':'+digest(identity)))
+        or (logical_id is None and hasattr(budget,'isolation') and not row['logical_id'].endswith(':'+digest(identity)))
         or row['request_id']!=hashlib.sha256(canonical([row['case_id'],row['logical_id'],row['attempt']]).encode()).hexdigest()
         or (tokens.get('prompt_tokens'),tokens.get('completion_tokens'))!=(row['input_tokens'],row['output_tokens'])
         or (usage.get('input_tokens'),usage.get('output_tokens'))!=(row['input_tokens'],row['output_tokens'])):
         raise BudgetStop('cached_response_verified_settled_receipt_required')
+    alias=_cache_logical_alias(row,budget,identity,logical_id,request_body=request_body)
+    if request_body is not None and value['request_body']!=request_body:
+        raise BudgetStop('cached_response_current_request_body_mismatch')
     from code_engine.orchestration.pilot_budget import cost_nusd,money_nusd
     model=budget.models[row['model_key']]
     if (usage.get('provider')!=model['provider'] or usage.get('model')!=model['model']
@@ -133,12 +189,25 @@ def _validate_cached(value,key,budget,identity, *, logical_id=None):
     if (root/'requests'/hashlib.sha256(row['request_id'].encode()).hexdigest()).exists():
         from code_engine.orchestration.pilot_attempt_evidence import read_verified
         evidence=read_verified(root,row['request_id'],expected_identity=identity)
+        binding=evidence['binding']
+        if (binding.get('case_id')!=row['case_id'] or binding.get('request_id')!=row['request_id']
+            or binding.get('logical_id')!=row['logical_id'] or binding.get('attempt')!=row['attempt']
+            or binding.get('stage')!=row['model_key']):
+            raise BudgetStop('cached_response_original_ledger_binding_mismatch')
+        if evidence['binding'].get('request_body_sha256')!=digest(value['request_body']):
+            raise BudgetStop('cached_response_original_request_body_drift')
         verified_raw=evidence['raw_provider_response']
         if budget.offline and evidence.get('response',{}).get('representation')=='reconstructed_or_fixture_bytes':
             verified_raw=json.loads(Path(evidence['response']['body']['path']).read_bytes())
         if verified_raw!=raw:raise BudgetStop('cached_response_transport_drift')
-        if not budget.offline and evidence.get('verified_transport_original') is not True:
+        if (alias or not budget.offline) and evidence.get('verified_transport_original') is not True:
             raise BudgetStop('cached_response_original_transport_required')
+        if alias:
+            from .reconciliation import recover_settled_response
+            restored=recover_settled_response(budget,row['request_id'],evidence_root=root,
+                                              expected_identity=identity,request_body=value['request_body'])
+            if restored['raw_provider_response']!=raw:
+                raise BudgetStop('cached_response_transport_drift')
 
 
 def next_action(budget, logical):

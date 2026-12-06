@@ -13,6 +13,38 @@ from code_engine.orchestration.pilot_backend import ExistingStagesBackend
 from code_engine.orchestration.pilot_case import PilotCaseExecutor
 from .storage import exhaustive, DownloadLedger, RunStore, file_hash, digest, atomic, canonical
 
+
+def _recover_source_views(sources, case_root, repository_root):
+    """Version local views; unsupported layouts stay visible as pending work."""
+    from .blind_source_projection import project_own_identity_source
+    from code_engine.fulltext.structural_table_source import TableProjectionReviewRequired
+    selected = []
+    for source in sources:
+        try:
+            view=project_own_identity_source(source, case_root/'source_views',
+                repository_root=repository_root, structural_tables=True)
+            # XML labels can concatenate with a DOI, defeating a word-boundary
+            # identifier regex. Never guess a masking boundary or send that
+            # ambiguous view: retain the publication for source review.
+            identifiers=[str(view['identity'][k]).casefold() for k in ('doi','pmcid')
+                         if view['identity'].get(k)]
+            if identifiers:
+                if file_hash(view['article_path'])!=view['binding']['source_sha256']:
+                    raise ValueError('selected_source_projection_hash_drift')
+                article=json.loads(Path(view['article_path']).read_text())
+                if any(identifier in str(section.get(field,'')).casefold()
+                       for identifier in identifiers for section in article['sections']
+                       for field in ('text','section_title')):
+                    raise TableProjectionReviewRequired('source_identifier_boundary_review_required')
+            selected.append(view)
+        except TableProjectionReviewRequired as error:
+            selected.append({**source, 'source_projection_review': {
+                'schema_version':'structural_source_projection_review_v1',
+                'reason':str(error), 'source_sha256':source['binding']['source_sha256'],
+                'scientific_authorization':False}})
+    return selected
+
+
 class DevelopmentSources:
     root = "DEVELOPMENT_RESEARCH_RUN_NOT_A_HISTORICAL_EXCLUSION_CERTIFICATE"
     def check_source_identity(self, identity, **kwargs):
@@ -62,7 +94,11 @@ class ResearchCatalog(CorpusStageCatalog):
             recover_metadata(self.corpus,request['case_id'],ctx['case_root']/'acquisition_recovery'/'metadata',continue_work=self.continue_work)
             recover_sources(self.corpus,ctx['ledger'],request['case_id'],ctx['case_root'],ctx['acquirer'],continue_work=self.continue_work)
             self.corpus.download(request['case_id'],continue_work=self.continue_work)
-            return list(self.corpus.selected(request['case_id']))
+            # Existing AVAILABLE handoffs also need the complete-view identity
+            # audit. Derive a versioned local view; never rewrite the corpus or
+            # original source journal to repair a later-window identity leak.
+            return _recover_source_views(self.corpus.selected(request['case_id']),
+                ctx['case_root'], Path(__file__).resolve().parents[3])
         return list(itertools.islice(super().select_sources(request), self.max_deep_papers))
 
 def make_catalog(case_root, run, request, frozen, controls, *, offline, metadata_client=None, source_transport=None):
@@ -136,6 +172,9 @@ def make_catalog(case_root, run, request, frozen, controls, *, offline, metadata
     if exhaustive(controls):
         recovery_acquirer=ProspectiveSourceAcquirer(cached_root,repository=Path(__file__).resolve().parents[3],execute_authorized=not offline,transport=source_transport,allow_local_projection=True) if cached_root else original_acquirer
         catalog.recovery_context={'ledger':ledger,'case_root':case_root,'acquirer':recovery_acquirer,'offline':offline}
+        if not offline:
+            from .blind_source_projection import TABLE_IDENTITY_VERSION
+            catalog.fingerprint=digest({'catalog':catalog.fingerprint,'source_projection_contract':TABLE_IDENTITY_VERSION})
     return catalog, registry, ledger
 
 def frozen_scientific_inputs(run, request):
@@ -191,7 +230,8 @@ def execute_modern(run, request, budget, catalog, registry, transport, *, frozen
     if "source_grounded_linkage" in budget.models:
         pricing["source_grounded_linkage"] = budget.models["source_grounded_linkage"]
     backend = ExistingStagesBackend(repository=Path(__file__).resolve().parents[3], catalog=catalog,
-                                    transport=transport, pricing=pricing,machine_reviewed=request['controls'].get('execution_profile')=='machine-reviewed-v1')
+                                    transport=transport, pricing=pricing,machine_reviewed=request['controls'].get('execution_profile') in ('machine-reviewed-v1','machine-reviewed-v2'),
+                                    scientific_policy='machine-dual-review-v2' if request['controls'].get('execution_profile')=='machine-reviewed-v2' else 'machine-dual-review-v1')
     modern = {"case_id": request["case_id"], "question": request["query"],
               "scope": {"review_scope": "DEVELOPMENT_RESEARCH_RUN"}, "evidence_mode": "development_research_run",
               "model_stages": {s: s for s in pricing}, "max_pairs": request["controls"]["max_pairs"]}
@@ -204,12 +244,14 @@ def execute_modern(run, request, budget, catalog, registry, transport, *, frozen
     modern['task_scope_contract']=scope
     modern['assessment_generation'] = 'native_source_assessment_generation_v1'
     modern['preserve_extraction_assets'] = True
-    if request['controls'].get('execution_profile')=='machine-reviewed-v1':
+    if request['controls'].get('execution_profile') in ('machine-reviewed-v1','machine-reviewed-v2'):
         from .machine_policy import validate_policy
         from .machine_authority import MachineAuthority
         validate_policy(budget.config)
-        modern['execution_profile']='machine-reviewed-v1'
-        authority=MachineAuthority(run.parents[1]/('.machine_authority_offline' if backend.fixture else '.machine_authority'),fixture=backend.fixture)
+        modern['execution_profile']=request['controls']['execution_profile']
+        from .scientific_binding import resolve_policy
+        options=resolve_policy(run.parents[1],budget.config,request['controls'])
+        authority=MachineAuthority(run.parents[1]/('.machine_authority_offline' if backend.fixture else '.machine_authority'),fixture=backend.fixture,**options)
         with authority.active():
             return PilotCaseExecutor(run/'science',registry,budget,backend,
                 model_cache=SourceModelCache(run.parents[1]/'shared_model_cache')).run(modern)

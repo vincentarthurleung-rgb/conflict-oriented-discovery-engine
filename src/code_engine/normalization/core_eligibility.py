@@ -38,7 +38,7 @@ def core_graph_eligibility(observation: dict[str, Any]) -> dict[str, Any]:
     authority=current_authority()
     if authority is not None and authority.accepts_native(observation):
         from code_engine.research.machine_projection import project_reviewed_native
-        observation=project_reviewed_native(observation)
+        observation=project_reviewed_native(observation,policy_version=authority.policy_id,identity_resources=authority.identity_resources)
     subject = resolve_graph_endpoint(observation, "subject")
     obj = resolve_graph_endpoint(observation, "object")
     sem_payload = observation.get("evidence_semantics")

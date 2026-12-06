@@ -13,7 +13,7 @@ from code_engine.research.publication_identity import source_work_key
 import httpx
 from code_engine.discovery.ai_review_shadow import content_hash,file_hash
 from code_engine.orchestration.pilot_budget import cost_nusd
-from code_engine.orchestration.pilot_replay import FrozenReplayBackend
+from code_engine.orchestration.pilot_replay import FrozenReplayBackend, QualityNoReviewableCandidates
 from code_engine.system_b.annotation_schemas.registry import canonical_json
 from code_engine.fulltext.fulltext_l1_v2 import build_prompt,parse_draft_response,token_budget_preflight,FulltextTokenBudget
 from code_engine.fulltext.source_windows import grouped_plan_windows,verify_plan_accounting,construction_window,mapped_evidence_segments,extraction_block
@@ -57,8 +57,18 @@ class PilotProviderTransport:
    raise
 
 class ExistingStagesBackend:
- def __init__(self,*,repository,catalog,transport,pricing,annotations=None,review_prompt=None,linkage_inputs=None,linkage_replays=None,machine_reviewed=False,live_quality_contract=None):
+ def __init__(self,*,repository,catalog,transport,pricing,annotations=None,review_prompt=None,linkage_inputs=None,linkage_replays=None,machine_reviewed=False,live_quality_contract=None,scientific_policy='machine-dual-review-v1',consolidated_repair=False,extraction_scope_contract='literal-experiment-scope-v1',review_field_contract=None):
   self.machine_reviewed=machine_reviewed
+  self.scientific_policy=scientific_policy
+  self.consolidated_repair=consolidated_repair
+  from code_engine.fulltext.fulltext_l1_v2 import validate_live_scope_contract
+  self.extraction_scope_contract=validate_live_scope_contract(extraction_scope_contract)
+  if review_field_contract not in (None,'candidate-field-audit-v1'):
+   raise ValueError('unknown_review_field_contract')
+  if review_field_contract and (not machine_reviewed or scientific_policy!='machine-dual-review-v2' or not consolidated_repair):
+   raise ValueError('field_audit_requires_explicit_consolidated_machine_v2')
+  self.review_field_contract=review_field_contract
+  if consolidated_repair and scientific_policy!='machine-dual-review-v2':raise ValueError('consolidated_repair_requires_layered_v2')
   if machine_reviewed and (annotations or linkage_replays):raise ValueError('machine_mode_forbids_legacy_annotation_or_Work_review_reuse')
   self.repository=Path(repository);self.catalog=catalog;self.transport=transport;self.fixture=bool(getattr(transport,'fixture',False));self.pricing=pricing;self.annotations=annotations or {};self.review_prompt=review_prompt
   self.live_quality_contract=not self.fixture if live_quality_contract is None else bool(live_quality_contract)
@@ -74,7 +84,17 @@ class ExistingStagesBackend:
   for pins in self.linkage_inputs.values():
    for pin in pins.values():pinned_json(pin)
   for pin in self.linkage_replays.values():pinned_json(pin)
-  return effective_dependencies(self.repository,review_prompt=self.review_prompt,contracts=(self.bmfile,self.qmfile),pricing=self.pricing,annotation_pins=self.annotations,catalog_fingerprint=content_hash({'catalog':self.catalog.fingerprint,'linkage_inputs':self.linkage_inputs,'linkage_replays':self.linkage_replays}),fixture=self.fixture)
+  manifest=effective_dependencies(self.repository,review_prompt=self.review_prompt,contracts=(self.bmfile,self.qmfile),pricing=self.pricing,annotation_pins=self.annotations,catalog_fingerprint=content_hash({'catalog':self.catalog.fingerprint,'linkage_inputs':self.linkage_inputs,'linkage_replays':self.linkage_replays}),fixture=self.fixture)
+  if self.scientific_policy=='machine-dual-review-v2':
+   value={k:v for k,v in manifest.items() if k!='sha256'}
+   value['scientific_evidence_recovery']={'policy':self.scientific_policy,'implementation_sha256':file_hash(self.repository/'src/code_engine/research/evidence_recovery.py')}
+   manifest={**value,'sha256':content_hash(value)}
+  if self.consolidated_repair:
+   value={k:v for k,v in manifest.items() if k!='sha256'}
+   value['extraction_scope_contract']=self.extraction_scope_contract
+   if self.review_field_contract is not None:value['review_field_contract']=self.review_field_contract
+   manifest={**value,'sha256':content_hash(value)}
+  return manifest
  @property
  def fingerprint(self):return self.dependency_manifest()['sha256']
  def bind_question_profile(self,intake):
@@ -84,14 +104,30 @@ class ExistingStagesBackend:
   return self.question_routing
  def classify_source(self,article):return paper_design(article)
  def select_sources(self,request):return self.catalog.select_sources(request)
- def cache_fingerprint(self,stage):return content_hash({'implementation':file_hash(Path(__file__)),'routing':implementation_identity(),'stage':stage,'builder_contract':file_hash(self.bmfile),'quality_contract':file_hash(self.qmfile)})
+ def cache_fingerprint(self,stage):
+  value={'implementation':file_hash(Path(__file__)),'routing':implementation_identity(),'stage':stage,'builder_contract':file_hash(self.bmfile),'quality_contract':file_hash(self.qmfile)}
+  if self.scientific_policy=='machine-dual-review-v2':value.update(scientific_policy=self.scientific_policy,evidence_recovery=file_hash(self.repository/'src/code_engine/research/evidence_recovery.py'))
+  return content_hash(value)
+ def effective_v3_window(self,payload):
+  window=payload.get('window')
+  if window is not None and self.scientific_policy=='machine-dual-review-v2':
+   from code_engine.research.evidence_recovery import expand_window_from_explicit_links
+   return expand_window_from_explicit_links(payload['article'],window,source_sha256=payload['source_sha256'])['window']
+  return window
  def prepare_v3_request(self,payload,*,model,max_output_tokens):
-  article=payload['article'];w=payload.get('window')
+  article=payload['article'];w=self.effective_v3_window(payload)
   block=extraction_block(w,article['pmcid'],article['pmid']) if w else {'block_id':source_work_key(article)+':complete_source','text':'\n\n'.join(s['text'] for s in article['sections']),'section':{},'paper_metadata':{k:article[k] for k in ('pmcid','pmid')}}
   audit=self._v3_preflight(article,block,max_output_tokens)
-  prompt,route=prepare_v3_prompt(article,block,question_domain=self.question_domain)
+  prompt,route=prepare_v3_prompt(article,block,question_domain=self.question_domain,live_contract=self.consolidated_repair,scope_contract=self.extraction_scope_contract)
+  if self.scientific_policy=='machine-dual-review-v2' and w and w.get('original_window_id'):
+   basis=[{'section_index':f['section_index'],'source_char_start':f['source_char_start'],'source_char_end':f['source_char_end'],'basis':f['evidence_recovery_basis']} for f in w.get('fragments',[]) if f.get('evidence_recovery_basis')]
+   prompt+='\nSOURCE_REFERENCE_RETRIEVAL_CANDIDATES (not shared-experiment or field-value authority): '+canonical_json(basis)
+   route['evidence_recovery_window']={'original_window_id':w['original_window_id'],'window_id':w['window_id'],'reference_basis':basis}
   route.update(question_intake=self.question_routing,preflight=audit)
   body={'model':model,'messages':[{'role':'system','content':prompt}],'response_format':{'type':'json_object'},'max_tokens':max_output_tokens,'thinking':{'type':'disabled'}}
+  if self.consolidated_repair:
+   from code_engine.fulltext.fulltext_l1_v2 import validate_live_draft_request
+   route['live_contract_preflight']=validate_live_draft_request(body,expected_prompt=prompt)
   route['provider_body_sha256']=content_hash(body)
   return body,block,route
  def linkage_supplement(self,observation_id):return self.linkage_inputs.get(observation_id)
@@ -133,6 +169,14 @@ class ExistingStagesBackend:
    from code_engine.acquisition.pilot_corpus import ResourcePause
    raise ResourcePause('model_context_limit_smaller_than_frozen_prompt_overhead')
   plan=grouped_plan_windows(source['article'],spec['binding']['source_sha256'],max_chars=min(16000,room),overlap_chars=min(256,max(0,min(16000,room)//8)),routing_domain=self.question_domain or 'general_biomedical')
+  if self.consolidated_repair:
+   from code_engine.fulltext.source_window_replanning import replan_source_windows
+   def check(window):
+    effective=self.effective_v3_window({'article':source['article'],'window':window,'source_sha256':spec['binding']['source_sha256']})
+    return routed_v3_preflight(source['article'],extraction_block(effective,source['article']['pmcid'],source['article']['pmid']),question_domain=self.question_domain,budget=FulltextTokenBudget(max_tokens=self.pricing['experimental_v3_core']['max_output_tokens']),live_contract=True,scope_contract=self.extraction_scope_contract)
+   plan=replan_source_windows(source['article'],plan,preflight=check)
+   if any(w.get('source_planning_status')=='CONFIGURATION_REJECTED' for w in plan['windows']):
+    raise ValueError('source_window_configuration_rejected_before_any_dispatch')
   verify_plan_accounting(source['article'],plan)
   self._windowplans[source_work_key(spec['identity'])]=plan
   bundles=[]
@@ -151,7 +195,9 @@ class ExistingStagesBackend:
   m['request']['model']=original['request']['model'];m['provider']=original['provider'];m['request_sha256']=content_hash(m['request']);self._documents[source_work_key(b['source']['identity'])]=b
   return m
  def quality_request(self,b,bm,br):
-  m=FrozenReplayBackend.quality_request(self,b,bm,br);original=json.loads(self.qmfile.read_text());m['request']['model']=original['request']['model'];m['request_sha256']=content_hash(m['request'])
+  m=FrozenReplayBackend.quality_request(self,b,bm,br,allow_empty=self.live_quality_contract,segmented=self.consolidated_repair)
+  if isinstance(m,QualityNoReviewableCandidates):return m
+  original=json.loads(self.qmfile.read_text());m['request']['model']=original['request']['model'];m['request_sha256']=content_hash(m['request'])
   if self.live_quality_contract:
    from code_engine.orchestration.pilot_quality_contract import render_live_quality_manifest
    m=render_live_quality_manifest(m,original)
@@ -178,14 +224,14 @@ class ExistingStagesBackend:
   else:body={'model':model,'messages':[{'role':'system','content':payload['prompt']},{'role':'user','content':canonical_json({'packet':payload['packet'],'core':payload['core']})}],'response_format':{'type':'json_object'},'max_tokens':m['max_output_tokens']}
   return len(canonical_json(body).encode())
  def _v3_preflight(self,article,block,max_output_tokens):
-  audit=routed_v3_preflight(article,block,question_domain=self.question_domain,budget=FulltextTokenBudget(max_tokens=max_output_tokens))
+  audit=routed_v3_preflight(article,block,question_domain=self.question_domain,budget=FulltextTokenBudget(max_tokens=max_output_tokens),live_contract=self.consolidated_repair,scope_contract=self.extraction_scope_contract)
   if audit['preflight_decision']!='execute_as_is':
    raise ValueError('frozen_V3_preflight_requires_source_replanning:'+','.join(audit['preflight_reasons']))
   return audit
  def prepare_model_request(self,stage,payload,*,provider,model,max_output_tokens):
   if stage=='machine_scientific_review':
    from code_engine.research.machine_review import request_body
-   body=request_body(payload,model=model,max_output_tokens=max_output_tokens)
+   body=request_body(payload,model=model,max_output_tokens=max_output_tokens,field_audit_contract=self.review_field_contract)
   elif stage=='joint_extraction_v2_candidate':
    from code_engine.orchestration.pilot_joint_extraction import request_body
    body=request_body(payload,model=model,max_output_tokens=max_output_tokens)
@@ -210,6 +256,15 @@ class ExistingStagesBackend:
    manifest=self._quality_contracts.get(content_hash(payload))
    if manifest is None:raise ValueError('quality_live_request_not_rendered_by_current_executor')
    validate_live_quality_manifest(manifest,json.loads(self.qmfile.read_text()),request_body=body)
+  if stage=='scientific_inclusion_model':
+   from code_engine.orchestration.pilot_assessment_generation import (INCLUSION_CONTRACT_V2, INCLUSION_CONTRACT_V3, validate_inclusion_model_request)
+   if payload.get('prompt_version') in (INCLUSION_CONTRACT_V2,INCLUSION_CONTRACT_V3):
+    validate_inclusion_model_request(payload,request_body=body)
+   elif getattr(self,'consolidated_repair',False):
+    raise ValueError('consolidated_inclusion_contract_version_required')
+  if stage=='machine_scientific_review' and self.review_field_contract is not None:
+   from code_engine.research.review_field_audit import validate_field_audit_request
+   validate_field_audit_request(body,expected_payload=payload,contract=self.review_field_contract)
   # The full provider request, including schema/prompt overhead, is bounded.
   if len(canonical_json(body).encode())>self.pricing[stage]['max_input_tokens']:raise ValueError('provider_request_context_limit; source is not silently truncated')
   return body
@@ -242,7 +297,8 @@ class ExistingStagesBackend:
  def derive_response(self,stage,payload,raw,*,request_body=None):
   if stage=='machine_scientific_review':
    from code_engine.research.machine_review import derive
-   return derive(raw)
+   actual_payload=json.loads(request_body['messages'][-1]['content']) if request_body is not None else None
+   return derive(raw,request_payload=actual_payload)
   if stage=='joint_extraction_v2_candidate':
    from code_engine.orchestration.pilot_joint_extraction import derive
    return derive(payload,raw)
@@ -255,7 +311,7 @@ class ExistingStagesBackend:
   if stage=='source_grounded_linkage' and (not raw.get('choices') or raw['choices'][0].get('finish_reason')!='stop'):
    return {'incomplete':{'reason':'linkage_provider_response_not_complete','raw_provider_response':raw},'records':[]}
   if stage=='experimental_v3_core':
-   article=payload['article'];window=payload.get('window');m=self.pricing[stage]
+   article=payload['article'];window=self.effective_v3_window(payload);m=self.pricing[stage]
    _,block,route=self.prepare_v3_request(payload,model=(request_body or m)['model'],max_output_tokens=request_body['max_tokens'] if request_body else m['max_output_tokens']);text=block['text']
   if stage in ('builder_v4','quality_v2'):out=raw
   else:
@@ -264,7 +320,12 @@ class ExistingStagesBackend:
     return {'incomplete':{'provider_parse_error':type(error).__name__+':'+str(error),'raw_provider_response':raw},'records':[]}
    if stage=='experimental_v3_core':
     ctx=TrustedDraftContextV3(run_id='source:'+payload['source_sha256'],block_id=block['block_id'],parent_block_id=None,child_block_id=None,block_text=text,source_block_hash=hashlib.sha256(text.encode()).hexdigest(),source_document_id=source_work_key(article),paper_id=source_work_key(article),pmid=str(article['pmid']) if article.get('pmid') else None,pmcid=article['pmcid'],section=window['section_title'] if window else None,fulltext_source_hash=payload['source_sha256'],source_artifact=payload['source_artifact'])
-    try:hydrated=hydrate_draft_response_v3(parse_draft_response(out),ctx)
+    try:
+     if self.consolidated_repair:
+      from code_engine.fulltext.fulltext_l1_v2 import parse_live_draft_response
+      draft=parse_live_draft_response(out)
+     else:draft=parse_draft_response(out)
+     hydrated=hydrate_draft_response_v3(draft,ctx)
     except (ValueError,KeyError,TypeError) as error:
      return {'incomplete':{'provider_parse_error':type(error).__name__+':'+str(error),'raw_provider_response':raw},'records':[]}
     from code_engine.extraction_assets.experimental_core.adapters import adapt_explicit_core
@@ -277,11 +338,21 @@ class ExistingStagesBackend:
      try:rebuilt=assemble_v3(formal,source_artifact=payload['source_artifact'],source_blocks={block['block_id']:text},separate_raw_values=self.machine_reviewed)
      except (ValueError,KeyError,TypeError) as error:
       out.setdefault('assembly_failures',[]).append({'observation_id':formal['observation_id'],'reason':type(error).__name__+':'+str(error)});continue
-     mapped=[piece for span in formal['provenance']['evidence_spans'] for piece in mapped_evidence_segments(window,span,block=block)]
+     try:mapped=[piece for span in formal['provenance']['evidence_spans'] for piece in mapped_evidence_segments(window,span,block=block,**({'segmented_structural':True} if self.consolidated_repair else {}))]
+     except ValueError as error:
+      if self.scientific_policy!='machine-dual-review-v2':raise
+      # A proven local span/formatting failure must not discard valid siblings.
+      # Filesystem/integrity failures still propagate to the executor unchanged.
+      local_errors={'masked_identity_span_is_not_verbatim_scientific_evidence','evidence_points_into_controller_prefix','window_evidence_offset_mismatch','table_formatting_or_cross_cell_span_is_not_verbatim_scientific_evidence','structural_source_span_bounds_invalid','table_formatting_has_no_quotable_source_segments'}
+      if str(error) not in local_errors:raise
+      out.setdefault('assembly_failures',[]).append({'observation_id':formal['observation_id'],'reason':type(error).__name__+':'+str(error),'failure_stage':'source_evidence_mapping','scientific_authorization':False});continue
      if any(x['section_index'] is None for x in mapped):
       out.setdefault('assembly_failures',[]).append({'observation_id':formal['observation_id'],'reason':'abstract_packet_mapping_requires_explicit_source_section'});continue
      evidence=[{**x,'source_section_text_sha256':hashlib.sha256(article['sections'][x['section_index']]['text'].encode()).hexdigest()} for x in mapped]
      packet={'packet_id':'packet_'+content_hash([formal['observation_id'],mapped]),'source':{**{k:article[k] for k in ('pmid','pmcid')},'article_path':payload['source_artifact'],'article_sha256':payload['source_sha256']},'V3_observation_id':formal['observation_id'],'Core_revision_id':rebuilt['envelope']['ExperimentalCore']['revision']['identity'],'experiment':{'scope':formal['experiment']['experiment_label_raw'],'factor':[x.get('target_mention') or x.get('condition_raw') for x in formal['interventions']],'measurement':formal['measurement'],'result':formal['observation']},'evidence_spans':evidence,'unresolved_information':rebuilt['missing']}
      prompt=Path(self.review_prompt).read_text() if self.review_prompt else (self.repository/'runs/20261017_code_ai_first_scientific_review_shadow_seen_offline/review_prompt_v1.txt').read_text()
      out['records'].append({'ExperimentalObservationV3':formal,'window_id':window['window_id'],'source_evidence':mapped,'packet_utf8':canonical_json(packet),'core_utf8':canonical_json(rebuilt['envelope']),'review_prompt_utf8':prompt,'assembly':{k:v for k,v in rebuilt.items() if k!='envelope'},'v3_lineage_material':{'raw_provider_response':raw,'validated_formal_v3':hydrated.formal_response,'hydration_context':asdict(ctx),'source_blocks':{block['block_id']:text},'window':window}})
+     if self.scientific_policy=='machine-dual-review-v2':
+      from code_engine.research.evidence_recovery import recover_evidence_candidates
+      out['records'][-1]['evidence_recovery']=recover_evidence_candidates(formal,article,window,source_sha256=payload['source_sha256'])
   return out

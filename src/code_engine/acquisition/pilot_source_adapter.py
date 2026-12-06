@@ -12,8 +12,8 @@ from scripts.run_code_post_pilot_handoff_to_construction_adapter_offline import 
 from scripts import search_plan_v24_alpha318a3_correction_reference as correction
 
 class ProspectiveSourceAcquirer:
- def __init__(self,root,*,repository,execute_authorized=False,transport=None,allow_local_projection=False):
-  self.root=Path(root).resolve();self.repository=Path(repository).resolve();self.authorized=execute_authorized;self.transport=transport;self.allow_local_projection=allow_local_projection
+ def __init__(self,root,*,repository,execute_authorized=False,transport=None,allow_local_projection=False,structural_tables=False):
+  self.root=Path(root).resolve();self.repository=Path(repository).resolve();self.authorized=execute_authorized;self.transport=transport;self.allow_local_projection=allow_local_projection;self.structural_tables=structural_tables
  def __call__(self,metadata):
   if not self.authorized and not getattr(self.transport,'offline',False):raise RuntimeError('new_literature_acquisition_not_authorized')
   identity={k:metadata[k] for k in ('pmid','pmcid','doi')}
@@ -38,9 +38,15 @@ class ProspectiveSourceAcquirer:
   try:envelope=adapter.adapt_verified_handoff(cfg,authority)
   except ValueError as error:
    if not self.allow_local_projection or 'source identifier in model-visible' not in str(error):raise
-   from code_engine.research.blind_source_projection import recover_verified_handoff
-   return recover_verified_handoff(cfg,authority,self.root/'derived_blinded')
+   from code_engine.research.blind_source_projection import recover_verified_handoff,TABLE_IDENTITY_VERSION,VERSION
+   return recover_verified_handoff(cfg,authority,self.root/'derived_blinded',
+       projection_version=TABLE_IDENTITY_VERSION if self.structural_tables else VERSION,
+       structural_tables=self.structural_tables)
   normalized=Path(envelope['controller_private_provenance']['normalized_jats_reference']['artifact_path']);article={**jats_source_view(normalized,identity),'article_path':str(private/'article_text.json')}
+  if self.structural_tables and jats_source_view(normalized,identity,structural_tables=True).get('source_view_contract'):
+   from code_engine.research.blind_source_projection import recover_verified_handoff,TABLE_IDENTITY_VERSION
+   return recover_verified_handoff(cfg,authority,self.root/'derived_structural_tables',
+       projection_version=TABLE_IDENTITY_VERSION,structural_tables=True)
   article_path=private/'article_text.json';raw=canonical_json(article)+'\n'
   if article_path.exists() and article_path.read_text()!=raw:raise ValueError('derived_source_drift')
   if not article_path.exists():article_path.write_text(raw)
@@ -58,8 +64,10 @@ class ProspectiveSourceAcquirer:
       pilot_root_sha256=root_hash,handoff_sha256=file_hash(journal/'handoff.json'),source_id=str(identity['pmid']),**identity)
   token_path=self.root/'derived'/str(identity['pmid'])/'token_authority.json'
   authority=json.loads(token_path.read_text())
-  from code_engine.research.blind_source_projection import recover_verified_handoff
-  return recover_verified_handoff(cfg,authority,self.root/'derived_blinded')
+  from code_engine.research.blind_source_projection import recover_verified_handoff,TABLE_IDENTITY_VERSION,VERSION
+  return recover_verified_handoff(cfg,authority,self.root/'derived_blinded',
+      projection_version=TABLE_IDENTITY_VERSION if self.structural_tables else VERSION,
+      structural_tables=self.structural_tables)
 
 class CorpusStageCatalog:
  def __init__(self,corpus,frozen_cases,*,execute_authorized=False,continue_work=lambda:True):

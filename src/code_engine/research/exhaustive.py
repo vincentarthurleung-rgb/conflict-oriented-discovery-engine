@@ -3,7 +3,7 @@
 Every paid request uses the original case-wide ResearchBudget and raw cache.
 No stage accepts a queue status as scientific authority.
 """
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from itertools import combinations, islice
 from pathlib import Path
 from .publication_identity import publication_key
@@ -14,7 +14,8 @@ from .storage import atomic, digest, file_hash, RunStore
 from .work_queue import WorkQueue
 from .record_store import load_records, export_records
 from code_engine.orchestration.pilot_backend import ExistingStagesBackend
-from code_engine.orchestration.pilot_case import PilotCaseExecutor
+from code_engine.orchestration.pilot_case import PilotCaseExecutor, CaseIntegrity, ModelFailure
+from code_engine.orchestration.pilot_attempt_evidence import sanitized_exception
 from code_engine.orchestration.pilot_model_cache import SourceModelCache
 from code_engine.orchestration.pilot_comparison import publication_identity_distinct
 from code_engine.orchestration.pilot_budget import BudgetStop
@@ -46,6 +47,72 @@ def _read_result(row):
     pin=result['package']
     if file_hash(pin['path'])!=pin['sha256']:raise ValueError('exhaustive_batch_package_hash_drift')
     return json.loads(Path(pin['path']).read_text())
+
+
+def _check_paid_safety(budget, cid):
+    snap=budget.snapshot(cid)
+    if snap.get('blocking_unknown_nusd',snap['unknown_nusd']) or snap['blocked_reason']:
+        raise BudgetStop('UNKNOWN_SPEND_REQUIRES_RECONCILIATION')
+
+
+def _check_package_stop(package, budget, cid, continue_work):
+    _check_paid_safety(budget,cid)
+    if package['terminal_state']=='INTEGRITY_FAILED':
+        raise CaseIntegrity('exhaustive_package_integrity_failed:'+package['reason'])
+    if not continue_work():raise ResourcePause('cancel_requested')
+    if package['terminal_state'] in ('BUDGET_STOP','PARTIAL_RESOURCE_STOP') and not package['run_manifest'].get('retained_record_manifest'):
+        raise BudgetStop(package['reason'])
+    if package['terminal_state']=='BUDGET_STOP':raise BudgetStop(package['reason'])
+
+
+@contextmanager
+def _execution_lease_scope(queue, run, progress):
+    """The caller owns the case lock; no worker remains after this scope.
+
+    Unknown/shared failures propagate. Graceful stops release unstarted leases;
+    abrupt process death is handled by WorkQueue.recover on the next execution.
+    """
+    reason='execution_scope_exit'
+    try:
+        yield
+    except BaseException as error:
+        reason='execution_failed:'+type(error).__name__
+        atomic(run/'exhaustive_failure.json',{
+            'schema_version':'exhaustive_execution_failure_v1',
+            'scope':'GLOBAL_STOP','queue_before_release':queue.snapshot(),
+            'error':sanitized_exception(error),'scientific_authorization':False})
+        raise
+    finally:
+        queue.release_leases(reason=reason)
+        progress()
+
+
+def _perform_paper(perform, source, dest, *, queue, identity, budget, cid):
+    """Only a typed, known-spend model failure is a paper-local exception.
+
+    Contract, identity, I/O, integrity and arbitrary exceptions are deliberately
+    not caught. Failure evidence is separate from valid scientific packages.
+    """
+    review=source.get('source_projection_review')
+    if review is not None:
+        _check_paid_safety(budget,cid)
+        if (review.get('schema_version')!='structural_source_projection_review_v1'
+                or review.get('source_sha256')!=source['binding']['source_sha256']
+                or not review.get('reason') or review.get('scientific_authorization') is not False):
+            raise CaseIntegrity('source_projection_review_binding_invalid')
+        queue.settle('paper',identity,'PENDING_REVIEW',
+            {'source_projection_review':review},reason=review['reason'])
+        return None
+    try:
+        return perform([source],dest,{'exhaustive_phase':'records'})
+    except ModelFailure as error:
+        _check_paid_safety(budget,cid)
+        failure=dest/'execution_failure.json'
+        atomic(failure,{'schema_version':'exhaustive_paper_failure_v1',
+            'scope':'PAPER_LOCAL','work_identity':identity,'source_identity':source['identity'],
+            'error':sanitized_exception(error),'scientific_authorization':False})
+        queue.settle('paper',identity,'FAILED',reason='MODEL_FAILED; evidence='+str(failure.resolve()))
+        return None
 
 
 def pair_payloads(entries):
@@ -82,8 +149,13 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
     from .machine_authority import MachineAuthority, runtime_fingerprint
     operator_root=case/('.machine_authority_offline' if controls['offline'] else '.machine_authority')/'operator_index'
     operator_versions={p.name:file_hash(p) for p in sorted(operator_root.glob('*.json'))}
-    binding=digest({'operator_resolution_versions':operator_versions,'inputs':frozen_inputs,'runtime':runtime_fingerprint(),'profile':controls.get('execution_profile'),
-                    'budget':budget.fingerprint,'catalog':catalog.fingerprint})
+    binding=digest({'operator_resolution_versions':operator_versions,'inputs':frozen_inputs,'runtime':runtime_fingerprint(),'profile':controls.get('execution_profile'),'scientific_policy_binding':controls.get('scientific_policy_binding'),
+                    'budget':budget.fingerprint,'catalog':catalog.fingerprint,
+                    **({'validation_mode':controls['validation_mode'],
+                        'validation_reference_run':controls.get('validation_reference_run')} if controls.get('validation_mode') else {}),
+                    **({'extraction_scope_contract':controls['extraction_scope_contract']} if controls.get('extraction_scope_contract') else {}),
+                    **({'review_field_contract':controls['review_field_contract']} if controls.get('review_field_contract') else {}),
+                    **({'retained_revalidation':controls['retained_revalidation']} if controls.get('retained_revalidation') else {})})
     work=root/binding; work.mkdir(exist_ok=True)
     queue=WorkQueue(work/'queue.sqlite'); queue.recover()
     RunStore.event(run,'exhaustive_acquisition','RUNNING',reason='Autonomous frozen queries; no reference identifiers used as retrieval input')
@@ -103,8 +175,10 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
         atomic(run/'exhaustive_progress.json',{'queue':queue.snapshot(),'work_directory':str(work)})
     progress()
     pricing={s:budget.models[s] for s in budget.models if s!='planner'}
-    machine=controls.get('execution_profile')=='machine-reviewed-v1'
-    authority=MachineAuthority(case/('.machine_authority_offline' if controls['offline'] else '.machine_authority'),fixture=controls['offline']) if machine else None
+    machine=controls.get('execution_profile') in ('machine-reviewed-v1','machine-reviewed-v2')
+    from .scientific_binding import resolve_policy
+    options=resolve_policy(case,budget.config,controls) if machine else {}
+    authority=MachineAuthority(case/('.machine_authority_offline' if controls['offline'] else '.machine_authority'),fixture=controls['offline'],**options) if machine else None
     base={'case_id':cid,'question':request['query'],'scope':{'review_scope':'DEVELOPMENT_RESEARCH_RUN'},
         'evidence_mode':'development_research_run','model_stages':{s:s for s in pricing},'max_pairs':None,
         'assessment_generation':'native_source_assessment_generation_v1','preserve_extraction_assets':True,
@@ -112,28 +186,67 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
     base.update({k:scope[k] for k in ('scientific_scope','unresolved_scientific_scope')})
     base['task_scope_contract']=scope
     if not controls['offline']:base['recovery_contract']='targeted_pipeline_recovery_v1'
-    if machine:base['execution_profile']='machine-reviewed-v1'
+    if controls.get('validation_mode')=='two-cohort-v1':base['recovery_contract']='targeted_pipeline_recovery_v2'
+    if machine:base['execution_profile']=controls['execution_profile']
     def perform(specs, job_root, additions):
+        additions=dict(additions)
+        if controls.get('retained_revalidation') and additions.get('exhaustive_phase')=='records':
+            if len(specs)!=1:raise ValueError('retained_revalidation_requires_one_acquired_source')
+            from .retained_revalidation import select_retained_revalidation
+            retained=select_retained_revalidation(controls['retained_revalidation'],specs[0])
+            if retained is not None:additions['retained_record_manifest']=retained
         backend=ExistingStagesBackend(repository=Path(__file__).resolve().parents[3],catalog=BatchCatalog(catalog,specs),
-            transport=transport,pricing=pricing,machine_reviewed=machine)
+            transport=transport,pricing=pricing,machine_reviewed=machine,
+            scientific_policy=options.get('policy_id','machine-dual-review-v1'),
+            consolidated_repair=controls.get('validation_mode')=='two-cohort-v1',
+            extraction_scope_contract=controls.get('extraction_scope_contract','literal-experiment-scope-v1'),
+            review_field_contract=controls.get('review_field_contract'))
         return PilotCaseExecutor(job_root/'science',registry,budget,backend,
             model_cache=SourceModelCache(case/'shared_model_cache')).run({**base,**additions,'resume_partial':True})
     def check_stop(package):
-        snap=budget.snapshot(cid)
-        if snap.get('blocking_unknown_nusd',snap['unknown_nusd']) or snap['blocked_reason']:raise BudgetStop('UNKNOWN_SPEND_REQUIRES_RECONCILIATION')
-        if not cont():raise ResourcePause('cancel_requested')
-        if package['terminal_state'] in ('BUDGET_STOP','PARTIAL_RESOURCE_STOP') and not package['run_manifest'].get('retained_record_manifest'):
-            raise BudgetStop(package['reason'])
-        if package['terminal_state']=='BUDGET_STOP':raise BudgetStop(package['reason'])
+        _check_package_stop(package,budget,cid,cont)
     stopped=None;blocked_comparison_records=[];candidate_enumeration_complete=False
-    with authority.active() if authority else nullcontext():
+    with _execution_lease_scope(queue,run,progress), authority.active() if authority else nullcontext():
         publisher=None
         if authority:
             from .machine_publication import PublicationStore
             publisher=PublicationStore(case/('machine_results_offline' if authority.fixture else 'machine_results'),authority)
+        pilot=None;pilot_result=None
+        if authority and authority.policy['version']==2:
+            from .answer_pilot import PilotGate, TwoCohortGate, development_reference
+            def pilot_allowed(source):
+                if not hasattr(budget,'isolation'):return None
+                from .reconciliation import QuarantinedWork
+                try:budget.isolation.assert_source_allowed(source['identity'])
+                except QuarantinedWork:return 'existing_publication_quarantine'
+                return None
+            gate = TwoCohortGate if controls.get('validation_mode')=='two-cohort-v1' else PilotGate
+            reference=development_reference(case,controls['validation_reference_run']) if controls.get('validation_reference_run') else None
+            pilot=gate(work/'answer_pilot',queue,allowed_source=pilot_allowed,
+                       **({'development_reference':reference} if controls.get('validation_mode')=='two-cohort-v1' else {}))
+        def evaluate_pilot():
+            snapshot=publisher.publish([])
+            pubs={publication_key(row['source_identity']) for row in pilot.selection['selection']}
+            count=sum(f['source_bindings'][0]['publication_identity'] in pubs for f in snapshot.get('experimental_facts',[]))
+            if controls.get('validation_mode')=='two-cohort-v1':
+                from .question_answer import answer_for_run
+                answer=answer_for_run(case,run,request,{})
+                return pilot.evaluate(valid_fact_count=count,question_fact_count=len(answer['evidence_rows']))
+            return pilot.evaluate(valid_fact_count=count)
         try:
             while cont():
-                batch=queue.claim('paper',controls['batch_size'])
+                selected=None
+                if pilot:
+                    pilot_result=evaluate_pilot()
+                    if pilot_result['status']=='BLOCKED':raise ResourcePause('FIRST_FIVE_VALIDATION_BLOCKED:'+','.join(pilot_result['blockers']))
+                    if (pilot_result['status']=='PASSED' and controls.get('validation_mode')=='two-cohort-v1'
+                            and controls.get('research_goal','question-answer-first-v1')=='question-answer-first-v1'):
+                        # Freeze the two batches for source checking before the
+                        # owner-authorized full-scientific-chain continuation.
+                        # A current fact count is not an accuracy benchmark.
+                        raise ResourcePause('TWO_COHORT_READY_SOURCE_CHECK_REQUIRED')
+                    if pilot_result['status']!='PASSED':selected=getattr(pilot,'active_identities',pilot.identities)
+                batch=queue.claim('paper',controls['batch_size'],identities=selected)
                 if not batch:break
                 # Each paper is its own failure boundary; batch size bounds the
                 # number leased, not the number ultimately processed.
@@ -145,7 +258,14 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
                         try:budget.isolation.assert_source_allowed(source['identity'])
                         except QuarantinedWork as error:
                             queue.settle('paper',row['identity'],'PENDING_REVIEW',reason=str(error));progress();continue
-                    package=perform([source],dest,{'exhaustive_phase':'records'})
+                    package=_perform_paper(perform,source,dest,queue=queue,identity=row['identity'],budget=budget,cid=cid)
+                    if package is None:
+                        progress()
+                        if pilot and controls.get('validation_mode')=='two-cohort-v1':
+                            pilot_result=evaluate_pilot()
+                            if pilot_result['status']=='BLOCKED':
+                                raise ResourcePause('TWO_COHORT_VALIDATION_BLOCKED:'+','.join(pilot_result['blockers']))
+                        continue
                     pin=_pin_package(package,dest/'package.json'); check_stop(package)
                     m=package['run_manifest'];windows=m.get('fulltext_coverage',{})
                     complete=all(w['source_processing_complete'] for w in windows.values())
@@ -157,7 +277,13 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
                         admission=m.get('machine_admission_summary',{})
                         publisher.pending(admission.get('pending_review',[]),merge=True,
                             resolved_ids=[r['observation_id'] for r in admission.get('observations',[])])
+                    if pilot and controls.get('validation_mode')=='two-cohort-v1':
+                        pilot_result=evaluate_pilot()
+                        if pilot_result['status']=='BLOCKED':
+                            raise ResourcePause('TWO_COHORT_VALIDATION_BLOCKED:'+','.join(pilot_result['blockers']))
             if not cont():raise ResourcePause('cancel_requested')
+            if controls.get('research_goal','question-answer-first-v1' if authority and authority.policy['version']==2 else 'full-scientific-chain')=='question-answer-first-v1':
+                raise ResourcePause('QUESTION_ANSWER_PHASE_READY_FULL_L4_REMAINS_QUEUED')
             # Indexed across all settled paper batches, including valid retained
             # observations from partially failed sources. Failures remain visible.
             entries=[];blocked_comparison_records=[]
@@ -218,9 +344,9 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
     summary=queue.snapshot(); paper=summary.get('paper',{});pairs=summary.get('pair',{})
     incomplete=any(count for states in summary.values() for state,count in states.items() if state in ('PENDING','LEASED','FAILED','PENDING_REVIEW'))
     status='EXHAUSTIVE_PAUSED' if stopped else 'EXHAUSTIVE_PARTIAL_WITH_FAILURES' if incomplete or coverage['partial'] or support_inventory['unsupported_or_unconfigured_papers'] else 'EXHAUSTIVE_PROCESSING_COMPLETED'
-    totals={'experimental_records':0,'formal_admitted_records':0,'pending_review_records':0,'fulltext_excluded':0,'L4_decisions':0,'decision_outcomes':{},'applicability_pending_records':0}
+    totals={'fact_admitted_records':0,'strict_causal_records':0,'applicability_technical_failures':0,'scientific_applicability_unknown':0,'experimental_records':0,'formal_admitted_records':0,'pending_review_records':0,'fulltext_excluded':0,'L4_decisions':0,'decision_outcomes':{},'applicability_pending_records':0}
     timings={}
-    dose_time={'records':0,'dose_literal_supported':0,'time_literal_supported':0,'dose_missing_or_unverified':0,'time_missing_or_unverified':0,'endpoints':{},'assays':{}}
+    dose_time={'records':0,'dose_literal_supported':0,'time_literal_supported':0,'dose_missing_or_unverified':0,'time_missing_or_unverified':0,'metric_semantics':'candidate_extraction_coverage_not_publication_reporting_rate','endpoints':{},'assays':{}}
     for kind in ('paper','pair'):
         seen_packages=set()
         for row in queue.rows(kind):
@@ -242,6 +368,10 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
                         value=facets[facet]['value'] or 'NOT_AVAILABLE'
                         dose_time[label][value]=dose_time[label].get(value,0)+1
                 admission=m.get('machine_admission_summary',{})
+                totals['fact_admitted_records']+=admission.get('fact_admitted_records',0)
+                totals['strict_causal_records']+=admission.get('strict_causal_records',0)
+                totals['applicability_technical_failures']+=sum(r.get('scope_level')=='observation' and r.get('assessment_state')=='INVALID_ASSESSMENT' for r in m.get('exhaustive_scientific_inclusion',[]))
+                totals['scientific_applicability_unknown']+=sum(r.get('scope_level')=='observation' and r.get('assessment_state')=='ASSESSED' and r.get('decision')=='UNCERTAIN' for r in m.get('exhaustive_scientific_inclusion',[]))
                 totals['formal_admitted_records']+=sum(o['status']=='AUTHORIZED_MACHINE_CORE_AND_CONTEXT_REVIEWED' for o in admission.get('observations',[]))
                 totals['pending_review_records']+=len(admission.get('pending_review',[]))
                 totals['applicability_pending_records']+=sum(r.get('scope_level')=='observation' and r.get('decision')=='UNCERTAIN' for r in m.get('exhaustive_scientific_inclusion',[]))
@@ -266,7 +396,9 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
         overlap={'reference_ids_sha256':file_hash(ids),'reference_candidates':len(ref),'autonomous_candidates':len(own),
             'overlap':len(own&ref),'reference_not_retrieved':sorted(ref-own),'autonomous_additions':sorted(own-ref),
             'reference_is_not_relevance_gold':True,'used_as_search_seed':False}
-    manifest={'stage_contract_version':'exhaustive_research_v2_recovery' if not controls['offline'] else 'exhaustive_research_v1','stages':[],
+    manifest={'stage_contract_version':('exhaustive_research_v3_scientific_layers'
+        if controls.get('execution_profile')=='machine-reviewed-v2' else
+        'exhaustive_research_v2_recovery' if not controls['offline'] else 'exhaustive_research_v1'),'stages':[],
         'recovery_contract':base.get('recovery_contract'),'task_scope':scope,
         'source_support_inventory':support_inventory,
         'literature_coverage':{k:v for k,v in coverage.items() if k!='papers'},'queue':summary,
@@ -276,7 +408,7 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
             'processing_failed':paper.get('FAILED',0),'processing_pending':paper.get('PENDING',0)+paper.get('LEASED',0)+paper.get('PENDING_REVIEW',0),'processing_quarantined_or_review':paper.get('PENDING_REVIEW',0),
             'comparison_candidates':sum(pairs.values()),'comparison_qualification_pending':len(blocked_comparison_records) if not stopped else None,'comparisons_completed':pairs.get('DONE',0),**totals,
             'published_conflicts':len(publication['formal_conflicts']) if publication else 0},
-        'machine_publication_summary':publication,'work_directory':str(work),'dose_time_quality':dose_time,'stage_wall_seconds':timings,'reference_comparison':overlap,'comparison_qualification_pending':blocked_comparison_records,
+        'answer_pilot':pilot_result,'machine_publication_summary':publication,'work_directory':str(work),'dose_time_quality':dose_time,'stage_wall_seconds':timings,'reference_comparison':overlap,'comparison_qualification_pending':blocked_comparison_records,
         'elapsed_seconds_this_invocation':round(time.monotonic()-started,3),
         'scientific_acceptance':'EVALUATE_PER_RECORD_AND_PAIR; execution completion is not scientific admission',
         'model_budget':budget.snapshot(cid),'search_exhausted':coverage['search_exhausted'],
