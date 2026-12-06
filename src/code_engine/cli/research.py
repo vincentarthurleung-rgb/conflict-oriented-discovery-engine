@@ -34,7 +34,7 @@ def build_parser():
             help='Versioned source-scope instructions; historical resumes keep their frozen renderer')
         s.add_argument('--retained-revalidation', type=Path,
             help='Pinned existing records for source revalidation after autonomous acquisition; no extraction resend')
-        s.add_argument('--review-field-contract', choices=('candidate-field-audit-v1',),
+        s.add_argument('--review-field-contract', choices=('candidate-field-audit-v1','candidate-field-audit-v2'),
             help='Explicit versioned field-by-field machine review; preserves historical review contracts')
         s.add_argument("--scientific-policy-binding",type=Path,help="Immutable case-bound scientific policy upgrade; no new spend permission")
         s.add_argument("--offline", action="store_true"); s.add_argument("--dry-run", action="store_true")

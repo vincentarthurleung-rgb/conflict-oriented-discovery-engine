@@ -139,25 +139,37 @@ def _prepare_records_v1(records, model_call, directory):
     return result
 
 
-def prepare_records(records, model_call, directory):
+def prepare_records(records, model_call, directory, *, progress_context=None):
     store = current_authority()
     if store is not None and store.policy['version']==2:
-        return _prepare_records_v2(records, model_call, directory)
+        return _prepare_records_v2(records, model_call, directory, progress_context=progress_context)
     return _prepare_records_v1(records, model_call, directory)
 
 
-def _prepare_records_v2(records, model_call, directory):
+def _prepare_records_v2(records, model_call, directory, *, progress_context=None):
     from .machine_facts import validate_experimental_fact, preflight_experimental_fact
     from .machine_links import materialize_reviewed_links
     from .machine_projection import project_reviewed_native
     from code_engine.orchestration.pilot_context_assets import materialize_native_context
     from code_engine.normalization.core_eligibility import core_graph_eligibility
+    from .paid_io import LogicalAttemptLimit
     store=current_authority();rows=[]
+    if progress_context is not None:
+        if (getattr(store,'review_field_contract',None)!='candidate-field-audit-v2'
+                or set(progress_context)!={'case_id','run_id'}):
+            raise ValueError('admission_progress_requires_explicit_v2_run_binding')
+    def checkpoint(record,row,phase):
+        if progress_context is not None:
+            from .machine_admission_progress import checkpoint_record_progress
+            checkpoint_record_progress(Path(directory)/'admission_record_progress'/progress_context['run_id'],record,row,
+                **progress_context,policy_sha256=store.policy_sha256,phase=phase)
     for record in records:
         envelope=json.loads(Path(record['core']).read_text())
         oid=envelope['ExperimentalObservationV3']['observation_id']
         row={'observation_id':oid,'human_gold':False,'fact_status':'PENDING_REVIEW',
              'causal_status':'NOT_AUTHORIZED','status':'PENDING_REVIEW','review_items':[]}
+        interrupted=False
+        checkpoint(record,row,'IN_PROGRESS')
         try:
             # Immutable source drift is global, even when local facts are incomplete.
             from .storage import file_hash
@@ -168,7 +180,9 @@ def _prepare_records_v2(records, model_call, directory):
                 if file_hash(context_pin['path']) != context_pin['sha256']:
                     raise ValueError('context_candidate_hash_drift')
             from .machine_component_recovery import recover_source_components
-            recovered=recover_source_components(record,Path(directory)/'source_component_recovery')
+            recovered=recover_source_components(record,Path(directory)/'source_component_recovery',
+                **({'source_field_semantics':'source-field-semantics-v1'}
+                    if getattr(store,'review_field_contract',None)=='candidate-field-audit-v2' else {}))
             if recovered:
                 record.update({k:recovered[k] for k in ('core','packet','prepared')})
                 for permission in ('experimental_fact_authorization','machine_review_authorization',
@@ -258,9 +272,35 @@ def _prepare_records_v2(records, model_call, directory):
                     and row.get('context_review',{}).get('status')=='APPROVED'):
                 row['status']='AUTHORIZED_MACHINE_CORE_AND_CONTEXT_REVIEWED'
             else:row['status']='FACT_ADMITTED_CAUSAL_PENDING'
+        except LogicalAttemptLimit as error:
+            # Only this controller-owned pre-dispatch condition is local, and
+            # only under the explicit new review contract. Financial limits,
+            # unknown sends, cache drift and cancellation still propagate.
+            from .reconciliation import stable_logical_id
+            items=row['review_items']
+            kind=items[0]['kind'] if len(items)==1 else None
+            allowed={f"machine_scientific_review:{record['record_key']}_{kind}_{lane}" for lane in ('A','B')}
+            if (getattr(store,'review_field_contract',None) not in ('candidate-field-audit-v1','candidate-field-audit-v2')
+                    or kind not in ('fact','core','context')
+                    or stable_logical_id(error.logical_id) not in allowed):
+                interrupted=True
+                raise
+            row.update(status='FACT_ADMITTED_CAUSAL_PENDING' if row['fact_status']=='ADMITTED_EXPERIMENTAL_FACT'
+                else 'PENDING_REVIEW', reason='review_attempt_limit_reached',
+                failure_class='REVIEW_ATTEMPTS_EXHAUSTED',
+                review_attempt_limit={'logical_id':error.logical_id,'attempts_used':error.attempts_used,
+                    'max_attempts':error.max_attempts,'review_kind':kind,
+                    'new_dispatch_authorized':False,'budget_or_attempts_reset':False})
         except (ValueError,KeyError,TypeError) as error:
-            if _global_integrity_failure(error):raise
+            if _global_integrity_failure(error):
+                interrupted=True
+                raise
             row.update(status='PENDING_REVIEW',reason=str(error),failure_class='TECHNICAL_VALIDATION_FAILURE')
+        except BaseException:
+            interrupted=True
+            raise
+        finally:
+            checkpoint(record,row,'INTERRUPTED' if interrupted else 'FINISHED')
         rows.append(row)
     result={'schema_version':'system_a_layered_admission_v2','policy_sha256':store.policy_sha256,
         'observations':rows,'pending_review':[r for r in rows if r['status']!='AUTHORIZED_MACHINE_CORE_AND_CONTEXT_REVIEWED'],

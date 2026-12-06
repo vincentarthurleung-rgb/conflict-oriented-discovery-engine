@@ -8,6 +8,32 @@ from code_engine.orchestration.pilot_budget import BudgetStop
 from .storage import canonical, digest
 
 
+class LogicalAttemptLimit(BudgetStop):
+    """Controller-confirmed, pre-dispatch exhaustion of one logical request.
+
+    This grants no retry, settlement or scientific permission. Only an explicit
+    new review execution may preserve this as pending record work.
+    """
+    def __init__(self, logical_id, attempts_used, max_attempts, *, reason='paid_request_recovery_required:exhausted:retry_limit'):
+        super().__init__(reason)
+        self.logical_id = logical_id
+        self.attempts_used = attempts_used
+        self.max_attempts = max_attempts
+
+
+def _attempt_limit(budget, logical, attempts_used, *, reason='paid_request_recovery_required:exhausted:retry_limit'):
+    # Unknown sends anywhere in the unisolated case remain a global stop. A
+    # local exhausted lineage cannot conceal another in-flight paid request.
+    snap = budget.snapshot()
+    if snap.get('blocked_reason'):
+        raise BudgetStop(snap['blocked_reason'])
+    unknown = snap.get('blocking_unknown_nusd', sum(row['reserved'] for row in snap['requests']
+        if row['state'] in ('DISPATCHED', 'UNVERIFIABLE_SPEND')))
+    if unknown:
+        raise BudgetStop('UNKNOWN_SPEND_REQUIRES_RECONCILIATION')
+    raise LogicalAttemptLimit(logical, attempts_used, budget.config['max_attempts'],reason=reason)
+
+
 def trace_attempt(budget, case_id, logical, attempt, stage, identity, body):
     request_id = hashlib.sha256(canonical([case_id, logical, attempt]).encode()).hexdigest()
     trace = AttemptEvidence(Path(budget.path).parent/'attempt_evidence', case_id=case_id,
@@ -222,7 +248,12 @@ def next_action(budget, logical):
         reserved=[r for r in rows if r['state']=='RESERVED']
         action=({'action':'reuse_reserved','attempt':reserved[0]['attempt'],'request_id':reserved[0]['request_id']}
                 if reserved else {'action':'first_attempt','attempt':len(rows)+1})
+    if action['action']=='exhausted' and action.get('reason')=='retry_limit':
+        _attempt_limit(budget, logical, action['attempts_used'])
     if action['action'] in ('blocked','exhausted','recover_settled'):
         raise BudgetStop('paid_request_recovery_required:'+action['action']+':'+action.get('reason','missing_verified_cache'))
-    if action['attempt']>budget.config['max_attempts']:raise BudgetStop('retry_limit')
+    if action['attempt']>budget.config['max_attempts']:
+        if action['action']=='first_attempt':
+            _attempt_limit(budget, logical, action.get('attempts_used',action['attempt']-1),reason='retry_limit')
+        raise BudgetStop('retry_limit')
     return action

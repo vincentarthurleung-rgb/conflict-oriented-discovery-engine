@@ -17,8 +17,15 @@ from .type_policy import assess_observation_type
 
 VERSION='v3_explicit_component_assembly_v1'
 MACHINE_VERSION='v3_explicit_component_assembly_v4_scoped_comparison_roles'
-def assemble_v3(formal,*,source_artifact,source_blocks,explicit_core=None,separate_raw_values=False):
+SEMANTIC_MACHINE_VERSION='v3_explicit_component_assembly_v5_source_field_semantics'
+def assemble_v3(formal,*,source_artifact,source_blocks,explicit_core=None,separate_raw_values=False,source_field_semantics=None):
  version=MACHINE_VERSION if separate_raw_values else VERSION
+ semantic_audit=None;group_roles={}
+ if source_field_semantics is not None:
+  from .source_field_semantics import VERSION as SEMANTIC_CONTRACT,project_source_fields
+  if source_field_semantics!=SEMANTIC_CONTRACT or not separate_raw_values or explicit_core is not None:raise ValueError('unsupported_source_field_semantics_assembly_mode')
+  formal,group_roles,semantic_audit=project_source_fields(formal,source_blocks)
+  version=SEMANTIC_MACHINE_VERSION
  formal=ExperimentalObservationV3.model_validate(formal).model_dump(mode='json');spans={s['evidence_span_id']:s for s in formal['provenance']['evidence_spans']}
  for s in spans.values():
   import hashlib
@@ -39,12 +46,13 @@ def assemble_v3(formal,*,source_artifact,source_blocks,explicit_core=None,separa
  factors=[];missing=[]
  def literal(value,refs):
   return value if isinstance(value,str) and value and any(value in spans[r]['text'] for r in refs if r in spans) else None
- candidates=explicit_factor_candidates(formal,bind_declared_arm_evidence=True,comparison_arm_role='experimental_group') if separate_raw_values else adapt_explicit_core(formal)['factors']
+ candidates=explicit_factor_candidates(formal,bind_declared_arm_evidence=True,comparison_arm_role='experimental_group',source_group_roles=group_roles) if separate_raw_values else adapt_explicit_core(formal)['factors']
  for n,x in enumerate(candidates):
   role=role_for(x)
   # Unknown/biomarker intervention semantics cannot become an intervention by
   # virtue of occupying the interventions array.
   if x.get('_source')=='interventions' and x.get('normalization_status')!='resolved':role='unresolved'
+  if x.get('_source_group_role'):role=x['_source_group_role']
   ev=x.get('evidence_span_ids',[])
   raw=(next((candidate for value in (x.get('raw_text'),x.get('agent_mention'),x.get('target_mention'),x.get('condition_raw')) if (candidate:=literal(value,ev)) is not None),None)
    if separate_raw_values else x.get('raw_text') or x.get('condition_raw') or x.get('target_mention') or x.get('agent_mention'))
@@ -81,6 +89,7 @@ def assemble_v3(formal,*,source_artifact,source_blocks,explicit_core=None,separa
  # keyword or mistakenly turning biomarker strata into an intervention.
  revision=StructuredExperimentalObservationRevision(structured_observation_revision_id=rev_id,identity=rev_id,source_observation_identity=formal['observation_id'],source_fulltext_v3_identity=formal['observation_id'],observation_type=typ,observation_type_authority='candidate_only',experiment_scope_identity=formal['experiment']['experiment_id'],experimental_factor_ids=[f['factor_id'] for f in factors],measurement_ids=[measurement['measurement_id']],observed_result_ids=[result['observed_result_id']],linkage_record_ids=[l['linkage_id'] for l in links],provenance=provenance).model_dump(mode='json')
  envelope={'ExperimentalObservationV3':formal,'ExperimentalCore':{'revision':revision,'factors':factors,'measurements':[measurement],'results':[result],'linkages':links},'scientific_authorization':False,'human_gold':False,'annotation_class':'AI_CONSTRUCTED_SOURCE_BOUND_UNREVIEWED'}
+ if semantic_audit is not None:envelope['source_field_semantics']={'schema_version':source_field_semantics,'projection':semantic_audit,'inherited_review_authorizations':False}
  audit=prepare_experimental_handoff(envelope,Path(source_artifact))['experimental_core_handoff_audit']
  missing+=['explicit_factor_to_measurement_linkage_missing','explicit_comparator_or_baseline_linkage_missing']
  if typ=='unresolved':missing.append('observation_type_unresolved_under_existing_registry')

@@ -5,6 +5,7 @@ create admitted facts, authorize A, invoke a model, or modify a budget ledger.
 The legacy first-five gate retains its original classification semantics.
 """
 
+import json
 import pytest
 
 from code_engine.research.answer_pilot import PilotGate, TwoCohortGate
@@ -89,6 +90,9 @@ def test_terminal_scientific_insufficiency_cannot_hide_technical_failure_when_co
     assert result['status'] == 'BLOCKED'
     assert result['active_cohort'] == 'DEVELOPMENT_REGRESSION'
     assert result['selected'] == first
+    checkpoint = json.loads((gate.root/'development_evaluation.json').read_text())
+    assert checkpoint['status'] == 'BLOCKED'
+    assert checkpoint['technical_failures']
     assert 'pilot_technical_or_response_contract_failure' in result['blockers']
     assert queue.snapshot()['paper'] == {'DONE': 5, 'PENDING': 7}
     _assert_no_authority_or_reset(result)

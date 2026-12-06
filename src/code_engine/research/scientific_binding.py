@@ -133,7 +133,7 @@ def resolve_policy(case, config, controls):
     if controls.get('review_field_contract') is not None:
         if selected['version']!=2 or controls.get('validation_mode')!='two-cohort-v1':
             raise ValueError('field_audit_requires_explicit_two_cohort_v2')
-        if controls['review_field_contract']!='candidate-field-audit-v1':
+        if controls['review_field_contract'] not in ('candidate-field-audit-v1','candidate-field-audit-v2'):
             raise ValueError('unknown_review_field_contract')
         options['review_field_contract']=controls['review_field_contract']
     return options

@@ -22,6 +22,7 @@ DEPENDENCIES = {
         'research/status_projection.py','research/adapters.py','research/exhaustive.py','research/work_queue.py',
         'research/execution_accounting.py','research/answer_pilot.py','research/machine_component_recovery.py',
         'research/source_scope_context.py','research/review_field_audit.py','research/retained_revalidation.py',
+        'research/machine_admission_progress.py',
 
         'research/machine_policy.py','research/machine_authority.py','research/machine_review.py','research/machine_pipeline.py','research/machine_publication.py','research/machine_projection.py','research/machine_operator.py','research/machine_client.py','research/machine_acceptance.py','research/machine_links.py',
         "orchestration/pilot_extraction_assets.py", "orchestration/pilot_context_assets.py", "orchestration/pilot_joint_extraction.py",
@@ -71,7 +72,7 @@ DEPENDENCIES = {
         "assembly", "adapters", "models", "factors", "identities", "type_policy",
         "linkage", "linkage_completeness", "comparison_semantics", "comparator_linkage",
         "integrity", "projection", "readiness_v2", "linkage_candidates",
-        "source_resolution_models", "source_envelope", "source_authority", "measurement_method", "repair_v1",
+        "source_resolution_models", "source_envelope", "source_authority", "measurement_method", "repair_v1", "source_field_semantics",
     )),
     "projection_and_semantics": (
         "discovery/dose_stratified_diagnostic.py",

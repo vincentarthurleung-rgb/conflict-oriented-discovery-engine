@@ -63,7 +63,7 @@ class ExistingStagesBackend:
   self.consolidated_repair=consolidated_repair
   from code_engine.fulltext.fulltext_l1_v2 import validate_live_scope_contract
   self.extraction_scope_contract=validate_live_scope_contract(extraction_scope_contract)
-  if review_field_contract not in (None,'candidate-field-audit-v1'):
+  if review_field_contract not in (None,'candidate-field-audit-v1','candidate-field-audit-v2'):
    raise ValueError('unknown_review_field_contract')
   if review_field_contract and (not machine_reviewed or scientific_policy!='machine-dual-review-v2' or not consolidated_repair):
    raise ValueError('field_audit_requires_explicit_consolidated_machine_v2')

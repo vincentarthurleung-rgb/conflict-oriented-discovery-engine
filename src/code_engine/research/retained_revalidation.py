@@ -74,7 +74,8 @@ def _records(entry):
                 raise ValueError('retained_revalidation_lineage_source_mismatch')
             validated = json.loads(Path(lineage['validated']['path']).read_text())
             if formal not in validated.get('experimental_observations', []):
-                raise ValueError('retained_revalidation_formal_lineage_mismatch')
+                from code_engine.extraction_assets.experimental_core.source_field_semantics import verify_source_field_projection
+                verify_source_field_projection(record, validated.get('experimental_observations', []))
     return rows
 
 

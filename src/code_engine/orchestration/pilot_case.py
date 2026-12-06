@@ -31,10 +31,11 @@ class ModelFailure(RuntimeError):pass
 class CaseIntegrity(ValueError):pass
 
 class PilotCaseExecutor:
-    def __init__(self,root:Path,seen,budget:ModelBudget,backend,*,model_cache=None):
+    def __init__(self,root:Path,seen,budget:ModelBudget,backend,*,model_cache=None,admission_progress_context=None):
         self.root=Path(root);self.seen=seen;self.budget=budget;self.backend=backend
         self.root.mkdir(parents=True,exist_ok=True)
         self.model_cache=model_cache or SourceModelCache(self.root.parent/'shared_model_cache')
+        self.admission_progress_context=admission_progress_context
 
     def run(self,request:dict):
         cid=request['case_id']
@@ -50,7 +51,7 @@ class PilotCaseExecutor:
                 while (revisions/str(index)/cid/'review_package.json').exists():
                     previous=json.loads((revisions/str(index)/cid/'review_package.json').read_text());index+=1
                 if previous['terminal_state'] not in ('BUDGET_STOP','PARTIAL_RESOURCE_STOP') and not (previous['terminal_state']=='MODEL_FAILED' and previous['run_manifest'].get('fulltext_coverage')):return previous
-                continued=PilotCaseExecutor(revisions/str(index),self.seen,self.budget,self.backend,model_cache=self.model_cache).run({**original,'continuation_of_package_sha256':previous['package_sha256']})
+                continued=PilotCaseExecutor(revisions/str(index),self.seen,self.budget,self.backend,model_cache=self.model_cache,admission_progress_context=self.admission_progress_context).run({**original,'continuation_of_package_sha256':previous['package_sha256']})
                 return continued
             return self._run_locked(request)
 
@@ -632,7 +633,7 @@ class PilotCaseExecutor:
                         break
                 elif stage=='machine_scientific_admission':
                     from code_engine.research.machine_pipeline import prepare_records
-                    value=prepare_records(records,model,dest)
+                    value=prepare_records(records,model,dest,progress_context=self.admission_progress_context)
                     manifest['machine_admission_summary']=value
                 elif stage=='machine_experimental_fact_publication':
                     from code_engine.research.machine_authority import current_authority

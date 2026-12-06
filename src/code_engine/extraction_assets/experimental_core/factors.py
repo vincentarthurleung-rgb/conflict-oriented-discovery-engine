@@ -5,7 +5,8 @@ from typing import Any
 
 
 def explicit_factor_candidates(source: dict[str, Any], *, bind_declared_arm_evidence: bool = False,
-                               comparison_arm_role: str = 'comparator') -> list[dict[str, Any]]:
+                               comparison_arm_role: str = 'comparator',
+                               source_group_roles: dict[int, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     if comparison_arm_role not in ('comparator', 'experimental_group'):
         raise ValueError('unsupported_comparison_arm_projection_role')
     rows: list[dict[str, Any]] = []
@@ -14,7 +15,16 @@ def explicit_factor_candidates(source: dict[str, Any], *, bind_declared_arm_evid
             rows.append({**item, "_source": "experimental_factors", "_order": index})
     for index, item in enumerate(source.get("interventions") or []):
         if isinstance(item, dict):
-            rows.append({**item, "_source": "interventions", "_order": index})
+            row = {**item, "_source": "interventions", "_order": index}
+            if source_group_roles and index in source_group_roles:
+                projection = source_group_roles[index]
+                if (projection['role'] not in ('control', 'experimental_group')
+                        or projection['agent_mention'] != item.get('agent_mention')
+                        or not projection['evidence_span_ids']
+                        or not set(projection['evidence_span_ids']) <= set(item.get('evidence_span_ids') or [])):
+                    raise ValueError('invalid_source_group_role_projection')
+                row['_source_group_role'] = projection['role']
+            rows.append(row)
     experiment = source.get("experiment") if isinstance(source.get("experiment"), dict) else {}
     for key, role in (
         ("control_arm_raw", "control"), ("comparison_arm_raw", comparison_arm_role),

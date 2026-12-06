@@ -70,7 +70,7 @@ class MachineAuthority:
         self.policy_sha256 = digest(self.policy)
         self.identity_resources = identity_resources
         self.policy_binding = policy_binding
-        if review_field_contract not in (None,'candidate-field-audit-v1'):
+        if review_field_contract not in (None,'candidate-field-audit-v1','candidate-field-audit-v2'):
             raise ValueError('unknown_review_field_contract')
         if review_field_contract and self.policy['version']!=2:
             raise ValueError('field_audit_requires_version_two_authority')

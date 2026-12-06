@@ -236,9 +236,10 @@ def execute_chain(root, *, fault=None, request_updates=None, review_field_contra
     return package, authority, transport, budget, executor, request
 
 
-def test_explicit_field_contract_real_gates_context_l4_and_publication(tmp_path):
+@pytest.mark.parametrize('field_contract', ['candidate-field-audit-v1', 'candidate-field-audit-v2'])
+def test_explicit_field_contract_real_gates_context_l4_and_publication(tmp_path, field_contract):
     package, authority, transport, budget, executor, request = execute_chain(tmp_path,
-        review_field_contract='candidate-field-audit-v1')
+        review_field_contract=field_contract)
     assert package['terminal_state'] == 'MACHINE_FORMAL_CONFLICT_PUBLISHED', package['reason']
     admission = package['run_manifest']['machine_admission_summary']
     assert admission['fact_admitted_records'] == admission['strict_causal_records'] == 2

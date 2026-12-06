@@ -108,7 +108,8 @@ class TwoCohortGate(PilotGate):
     """A frozen development cohort then the next five; never a full-task cap."""
     VERSION = 'question_answer_two_cohort_v1'
 
-    def __init__(self, directory, queue, *, allowed_source=None, development_reference=None):
+    def __init__(self, directory, queue, *, allowed_source=None, development_reference=None, progress_context=None):
+        self.progress_context=progress_context
         root = Path(directory); root.mkdir(parents=True, exist_ok=True)
         path = root / 'selection.json'
         if not path.exists():
@@ -130,22 +131,24 @@ class TwoCohortGate(PilotGate):
         if self.selection.get('development_reference') != development_reference:
             raise ValueError('development_cohort_reference_drift')
 
-    def evaluate(self, *, valid_fact_count, question_fact_count=None):
-        first = self.identities[:PILOT_SIZE]
-        initial = super().evaluate(valid_fact_count=valid_fact_count, identities=first,
-                                   require_facts=False, output_name='development_evaluation.json')
-        if initial['status'] == 'PASSED':
-            value = super().evaluate(valid_fact_count=valid_fact_count,
-                                     output_name='combined_evaluation.json')
-            active = 'GENERALIZATION'
-        else:
-            value, active = initial, 'DEVELOPMENT_REGRESSION'
-        if len(self.identities) != 2 * PILOT_SIZE:
-            value['blockers'].append('two_cohort_requires_ten_processable_sources')
+    def _inspect_packaged_stages(self, value):
         rows = {row['identity']: row for row in self.queue.rows('paper')}
         limitations = []
         for key in value['selected']:
             row = rows[key]
+            if self.progress_context is not None:
+                from .machine_admission_progress import read_record_progress
+                context=self.progress_context
+                progress=read_record_progress(self.root.parent/'papers'/key/'science'/context['case_id']/
+                    'admission_record_progress'/context['run_id'],**context)
+                seen={(item['identity'],item.get('observation_id')) for item in value['technical_failures']}
+                for entry in progress['records']:
+                    diagnostic=entry['diagnostic'];identity=(key,entry['binding']['observation_id'])
+                    if diagnostic.get('failure_class')=='TECHNICAL_VALIDATION_FAILURE' and identity not in seen:
+                        value['technical_failures'].append({'identity':key,'observation_id':identity[1],
+                            'stage':'machine_scientific_admission','reason':diagnostic.get('reason') or
+                            'recorded_machine_response_contract_invalid','progress_phase':entry['phase']})
+                        seen.add(identity)
             if not row['result'] or row['state'] in ('PENDING', 'LEASED'):
                 continue
             package = _read_pinned_package(row)
@@ -155,7 +158,9 @@ class TwoCohortGate(PilotGate):
             # cohort. Scientific unknowns and attempt-limit pending items are
             # not technical failures. Historical first-five logic is unchanged.
             for observation in package['run_manifest'].get('machine_admission_summary', {}).get('observations', []):
-                if observation.get('failure_class') == 'TECHNICAL_VALIDATION_FAILURE':
+                if (observation.get('failure_class') == 'TECHNICAL_VALIDATION_FAILURE'
+                        and not any(item['identity']==key and item.get('observation_id')==observation['observation_id']
+                            for item in value['technical_failures'])):
                     value['technical_failures'].append({'identity':key,
                         'observation_id':observation['observation_id'],
                         'stage':'machine_scientific_admission',
@@ -172,6 +177,28 @@ class TwoCohortGate(PilotGate):
                                                 'reason':outcome.get('reason') or status})
         if value['technical_failures'] and 'pilot_technical_or_response_contract_failure' not in value['blockers']:
             value['blockers'].append('pilot_technical_or_response_contract_failure')
+        if value['blockers']:
+            value['status'] = 'BLOCKED'
+        return limitations
+
+    def evaluate(self, *, valid_fact_count, question_fact_count=None):
+        first = self.identities[:PILOT_SIZE]
+        initial = super().evaluate(valid_fact_count=valid_fact_count, identities=first,
+                                   require_facts=False, output_name='development_evaluation.json')
+        limitations = self._inspect_packaged_stages(initial)
+        initial['identity'] = digest({k:v for k,v in initial.items() if k!='identity'})
+        atomic(self.root/'development_evaluation.json', initial)
+        if initial['status'] == 'PASSED':
+            value = super().evaluate(valid_fact_count=valid_fact_count,
+                                     output_name='combined_evaluation.json')
+            limitations = self._inspect_packaged_stages(value)
+            value['identity'] = digest({k:v for k,v in value.items() if k!='identity'})
+            atomic(self.root/'combined_evaluation.json', value)
+            active = 'GENERALIZATION'
+        else:
+            value, active = initial, 'DEVELOPMENT_REGRESSION'
+        if len(self.identities) != 2 * PILOT_SIZE:
+            value['blockers'].append('two_cohort_requires_ten_processable_sources')
         if not value['pending'] and active == 'GENERALIZATION' and question_fact_count == 0:
             value['blockers'].append('no_current_question_supported_fact')
         if value['blockers']:

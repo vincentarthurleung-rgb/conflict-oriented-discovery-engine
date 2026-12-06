@@ -7,6 +7,8 @@ from copy import deepcopy
 import json
 
 VERSION = 'candidate-field-audit-v1'
+VERSION_V2 = 'candidate-field-audit-v2'
+SUPPORTED_CONTRACTS = (VERSION, VERSION_V2)
 MAX_FIELDS = 256
 MAX_VALUE_CHARACTERS = 32000
 
@@ -75,12 +77,12 @@ def required_field_audit(candidate):
 
 
 def enable_field_audit(payload, contract):
-    if contract not in (None, VERSION):
+    if contract is not None and contract not in SUPPORTED_CONTRACTS:
         raise ValueError('unknown_machine_field_audit_contract')
     if contract is None or payload.get('kind') not in ('core', 'fact'):
         return payload
     result = deepcopy(payload)
-    result['field_audit_contract'] = VERSION
+    result['field_audit_contract'] = contract
     result['required_field_audit'] = required_field_audit(result['candidate'])
     return result
 
@@ -90,7 +92,7 @@ def audit_requested(payload):
         if payload and 'required_field_audit' in payload:
             raise ValueError('machine_field_audit_contract_missing')
         return False
-    if payload['field_audit_contract'] != VERSION or payload.get('kind') not in ('core', 'fact'):
+    if payload['field_audit_contract'] not in SUPPORTED_CONTRACTS or payload.get('kind') not in ('core', 'fact'):
         raise ValueError('unknown_machine_field_audit_contract')
     if exact_json(payload.get('required_field_audit')) != exact_json(required_field_audit(payload['candidate'])):
         raise ValueError('machine_field_audit_request_inventory_mismatch')
@@ -100,6 +102,55 @@ def audit_requested(payload):
 def exact_json(value):
     # JSON spelling distinguishes true/1, integer/float, empty/null and strings.
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def response_schema(payload):
+    """Compile the selected contract from the validated immutable inventory.
+
+    V1's historical schema remains byte-compatible.  V2 puts field_audit first
+    and binds its array count and allowed paths to this particular candidate.
+    Duplicate/omitted paths and value substitutions are still checked locally;
+    a textual JSON schema is not a provider-side enforcement guarantee.
+    """
+    if not audit_requested(payload):
+        raise ValueError('machine_field_audit_contract_missing')
+    from .machine_review import ReviewV2FieldAudit
+    schema = deepcopy(ReviewV2FieldAudit.model_json_schema())
+    if payload['field_audit_contract'] == VERSION:
+        return schema
+    inventory = payload['required_field_audit']
+    fields = schema['properties']['field_audit']
+    fields['minItems'] = fields['maxItems'] = len(inventory)
+    schema['$defs']['CandidateFieldAudit']['properties']['field_path']['enum'] = [
+        row['field_path'] for row in inventory]
+    schema['properties'] = {'field_audit': fields, **{
+        key: value for key, value in schema['properties'].items() if key != 'field_audit'}}
+    schema['required'] = ['field_audit', *[key for key in schema['required'] if key != 'field_audit']]
+    return schema
+
+
+def instruction_for(payload):
+    """Keep historical instructions frozen; V2 prioritizes complete auditing."""
+    if not audit_requested(payload):
+        raise ValueError('machine_field_audit_contract_missing')
+    if payload['field_audit_contract'] == VERSION:
+        return INSTRUCTION
+    count = len(payload['required_field_audit'])
+    return (
+        f'Candidate field audit contract {VERSION_V2}: Your first output property MUST be '
+        f'field_audit, containing exactly {count} items. Complete this array before returning '
+        'criteria, factors, overall or link_proposals. Copy every required_field_audit field_path '
+        'exactly once and copy its candidate_value into observed_candidate_value with exactly '
+        'the same JSON value and type, including null. Never return an empty array, skip fields, '
+        'or stop at an overall decision. Even if a criterion or overall is FAIL or INSUFFICIENT, '
+        'all required field rows must still be returned. A null value is an actual candidate '
+        'value that must be copied and assessed; it does not remove that row. '
+        'For each row provide status, rationale and evidence_refs. Unresolved support must be '
+        'INSUFFICIENT, with an honest rationale and possibly empty evidence_refs; never invent '
+        'evidence or prefill PASS to finish the inventory. The schema minItems/maxItems and '
+        'field_path enum are bound to this request only. Array order may follow the supplied '
+        'inventory, but every path must occur exactly once. '
+        + INSTRUCTION.split(': ', 1)[1])
 
 
 def validate_field_audit(review, payload):
@@ -132,14 +183,23 @@ def validate_field_audit_request(actual_body, expected_payload, contract):
     actual = json.loads(actual_body['messages'][-1]['content'])
     if exact_json(actual) != exact_json(expected) or not audit_requested(actual):
         raise ValueError('machine_field_audit_actual_request_mismatch')
-    from .machine_review import ReviewV2FieldAudit
     system = actual_body['messages'][0]['content']
     marker = system.rfind('{"policy":')
-    if marker < 0 or INSTRUCTION not in system:
+    if marker < 0 or instruction_for(actual) not in system:
         raise ValueError('machine_field_audit_actual_schema_missing')
     schema = json.loads(system[marker:])
-    if schema.get('schema') != ReviewV2FieldAudit.model_json_schema():
+    if schema.get('schema') != response_schema(actual):
         raise ValueError('machine_field_audit_actual_schema_mismatch')
+    if actual['field_audit_contract'] == VERSION_V2:
+        from .storage import digest
+        if digest(schema.get('policy')) != actual['policy_sha256']:
+            raise ValueError('machine_field_audit_actual_policy_content_mismatch')
+        if (len(actual_body['messages']) != 2
+                or [row.get('role') for row in actual_body['messages']] != ['system', 'user']
+                or actual_body.get('response_format') != {'type': 'json_object'}):
+            raise ValueError('machine_field_audit_actual_transport_mismatch')
+        if next(iter(schema['schema']['properties']), None) != 'field_audit':
+            raise ValueError('machine_field_audit_output_inventory_not_first')
     if schema.get('policy_sha256') != actual['policy_sha256']:
         raise ValueError('machine_field_audit_actual_policy_mismatch')
     minimum = 512 + 48 * len(actual['required_field_audit']) + sum(

@@ -202,7 +202,10 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
             extraction_scope_contract=controls.get('extraction_scope_contract','literal-experiment-scope-v1'),
             review_field_contract=controls.get('review_field_contract'))
         return PilotCaseExecutor(job_root/'science',registry,budget,backend,
-            model_cache=SourceModelCache(case/'shared_model_cache')).run({**base,**additions,'resume_partial':True})
+            model_cache=SourceModelCache(case/'shared_model_cache'),
+            admission_progress_context=({'case_id':cid,'run_id':run.name}
+                if controls.get('review_field_contract')=='candidate-field-audit-v2' else None)
+            ).run({**base,**additions,'resume_partial':True})
     def check_stop(package):
         _check_package_stop(package,budget,cid,cont)
     stopped=None;blocked_comparison_records=[];candidate_enumeration_complete=False
@@ -223,7 +226,9 @@ def execute_exhaustive(run, request, budget, catalog, registry, transport, froze
             gate = TwoCohortGate if controls.get('validation_mode')=='two-cohort-v1' else PilotGate
             reference=development_reference(case,controls['validation_reference_run']) if controls.get('validation_reference_run') else None
             pilot=gate(work/'answer_pilot',queue,allowed_source=pilot_allowed,
-                       **({'development_reference':reference} if controls.get('validation_mode')=='two-cohort-v1' else {}))
+                       **({'development_reference':reference} if controls.get('validation_mode')=='two-cohort-v1' else {}),
+                       **({'progress_context':{'case_id':cid,'run_id':run.name,'policy_sha256':authority.policy_sha256}}
+                           if controls.get('review_field_contract')=='candidate-field-audit-v2' else {}))
         def evaluate_pilot():
             snapshot=publisher.publish([])
             pubs={publication_key(row['source_identity']) for row in pilot.selection['selection']}
